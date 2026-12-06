@@ -240,6 +240,9 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// The elastic indexer keys (qsa_set_idx_elastic): `idx_pooled` is in a VMM range of the same registry, mapped
+    /// only as far as the context needs; -1: carved from the arena for the whole context.
+    int32_t idx_elastic = -1;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -296,6 +299,13 @@ void qsa_set_kv_resident(int64_t cells);
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
+/// THE ELASTIC INDEXER KEYS (STRATA_IDX_GROW=1).  A main layer's pooled indexer keys (fp32, one row per idx_block
+/// cells: 128 MiB a QSA layer at 1M cells) get addresses for the whole context but physical memory only as far as the
+/// requests reach, in the same registry as the elastic K/V, so qsa_kv_elastic_cells / need / grow / shrink cover them
+/// too.  Unlike the elastic K/V it also works with KV streaming (mode 1), where the K/V pools stay a fixed window and
+/// these rows were the part of the session that grew with --max-context.  Set before sizing the session.
+void qsa_set_idx_elastic(bool enabled);
+bool qsa_idx_elastic();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.

@@ -635,19 +635,24 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
+bool g_idx_elastic = false;
 struct ElasticPool {
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
     int64_t n_slots = 0, page_size = 0;
+    int64_t pad_cells = 0;                 // cells past the context a slot count must also cover (the indexer's 2 spare rows)
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
+
+/// The indexer keys' pool: rows of idx_dim floats, one per idx_block cells, in slots of kIdxSlotRows rows.
+constexpr int64_t kIdxSlotRows = 64;
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
     const uint64_t G = strata::core::vmm_granularity();
     return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
 }
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
-    return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
+    return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.pad_cells + p.page_size - 1) / p.page_size, 1));
 }
 /// Whole page slots every array of the pool has mapped.
 int64_t pool_slots_mapped(const ElasticPool& p) {
@@ -693,9 +698,12 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
+void qsa_set_idx_elastic(bool enabled) { g_idx_elastic = enabled && strata::core::vmm_available(); }
+bool qsa_idx_elastic() { return g_idx_elastic; }
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    for (const auto& p : g_pools)
+        cells = std::min<int64_t>(cells, std::max<int64_t>(pool_slots_mapped(*p) * p->page_size - p->pad_cells, 0));
     return cells;
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
@@ -807,7 +815,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    if (!(g_idx_elastic && ring_cells <= 0 && p.pooled_rows > 2))             // the elastic keys: their own VMM range
+        n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                         // pooled
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
@@ -905,10 +914,34 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    const uint64_t idx_pooled_begin = c.used;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
-    st.idx_pooled_allocation = st.idx_pooled;
-    st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+    st.idx_elastic = -1;
+    if (g_idx_elastic && ring_cells <= 0 && p.pooled_rows > 2) {
+        // the elastic indexer keys: addresses for every row of the context, the first cells' rows mapped (zeroed, as
+        // qsa_state_zero would); the registry's grow / shrink then map them with the K/V's cells
+        auto pool = std::make_unique<ElasticPool>();
+        const uint64_t G = strata::core::vmm_granularity();
+        const uint64_t per = (uint64_t) kIdxSlotRows * s.idx_dim * 4;
+        pool->off = {0};
+        pool->per_slot = {per};
+        pool->n_slots = (p.pooled_rows + kIdxSlotRows - 1) / kIdxSlotRows;
+        pool->page_size = kIdxSlotRows * s.idx_block;
+        pool->pad_cells = (p.pooled_rows - max_cells / s.idx_block) * s.idx_block;   // the 2 spare rows
+        if (!pool->range.reserve(((uint64_t) pool->n_slots * per + G - 1) / G * G) ||
+            !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
+            std::fprintf(stderr, "strata: the elastic indexer keys could not reserve or map their rows\n");
+            return 0;
+        }
+        st.idx_pooled = (float*) pool->range.base();
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = (size_t) p.pooled_rows * s.idx_dim * 4;
+        st.idx_elastic = (int32_t) g_pools.size();
+        g_pools.push_back(std::move(pool));
+    } else {
+        const uint64_t idx_pooled_begin = c.used;
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        st.idx_pooled_allocation = st.idx_pooled;
+        st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+    }
     st.idx_block_pos = c.take<int32_t>(1);
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
@@ -1026,7 +1059,12 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    size_t pooled_bytes = (size_t) st.idx_pooled_rows * s.idx_dim * 4;
+    if (st.idx_elastic >= 0) {   // elastic keys: the mapped rows (the rest is zeroed when it is mapped)
+        const ElasticPool& ip = *g_pools[(size_t) st.idx_elastic];
+        pooled_bytes = std::min<size_t>(pooled_bytes, (size_t) pool_slots_mapped(ip) * (size_t) ip.per_slot[0]);
+    }
+    cudaMemsetAsync(st.idx_pooled, 0, pooled_bytes, cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

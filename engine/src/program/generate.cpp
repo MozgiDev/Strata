@@ -3490,6 +3490,8 @@ std::string nibble_refusal(const Options& o) {
         if (o.expert_cache_remote[r] > 0 || o.expert_cache_remote_auto[r])
             return "remote expert caches (--expert-cache-device1..3 hold GGUF blobs)";
     if (o.kv_grow) return "--kv-grow (the elastic K/V moves slots at their GGUF size)";
+    if (const char* x = std::getenv("STRATA_IDX_GROW"); x != nullptr && x[0] != '\0' && x[0] != '0')
+        return "STRATA_IDX_GROW (the elastic indexer keys move slots at their GGUF size)";
     if (o.vram_elastic) return "--vram-elastic (it refills slots with GGUF blobs)";
     if (o.expert_profile.empty())
         return "no --expert-profile (every expert must be VRAM-resident from the profile fill)";
@@ -8101,7 +8103,19 @@ int main(int argc, char** argv) {
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
-            strata::core::ExpertCache::set_vmm(on);
+            // STRATA_IDX_GROW=1 (opt-in): the indexer's pooled keys grow with the context the same way (kvg_ensure), with or
+            // without KV streaming.  With streaming they were what --max-context cost in VRAM: fp32, a row per 4 cells,
+            // every QSA layer (q4_lite: 1.25 GiB at 1M cells, 0.31 at 262K), taken from the expert cache at start.
+            const char* xv = std::getenv("STRATA_IDX_GROW");
+            const bool idx_asked = xv != nullptr && xv[0] != '\0' && xv[0] != '0';
+            const bool idx_on = idx_asked && !multi_gpu && !o.expert_profile.empty() && !o.resident_cpu_experts &&
+                                o.expert_cache != 0 && !remote && strata::core::vmm_available() && o.batch == 0 &&
+                                !o.vram_elastic && o.peer_device < 0;
+            if (idx_asked && !idx_on)
+                std::fprintf(stderr, "strata generate: STRATA_IDX_GROW is off (one GPU, a profile, every expert in RAM, "
+                                     "no --batch, --vram-elastic or --peer-device)\n");
+            strata::core::qsa_set_idx_elastic(idx_on);
+            strata::core::ExpertCache::set_vmm(on || idx_on);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -11946,7 +11960,8 @@ int main(int argc, char** argv) {
     // cells and a longer prompt wrote past them (an illegal memory access).
     auto kvg_start = [&](int64_t top) {
         const strata::core::KvGrowStart s = strata::core::kv_grow_start(
-            strata::core::qsa_kv_elastic(), xcache.vmm_range() != nullptr, d_res != nullptr && !host_res.empty(),
+            strata::core::qsa_kv_elastic() || strata::core::qsa_idx_elastic(), xcache.vmm_range() != nullptr,
+            d_res != nullptr && !host_res.empty(),
             srcp != nullptr, top, kvg.floor);
         kvg.on = s.on;
         kvg.from_cache = s.from_cache;
@@ -24808,7 +24823,7 @@ int main(int argc, char** argv) {
                     const char* e = std::getenv("STRATA_PREFILL_ALWAYS_BORROW");
                     return e != nullptr && e[0] == '1';
                 }();
-                if (!no_free_skip && !o.kv_grow) {
+                if (!no_free_skip && !o.kv_grow && !strata::core::qsa_idx_elastic()) {
                     const uint64_t own_need =
                         strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
                     size_t fb = 0, tb = 0;

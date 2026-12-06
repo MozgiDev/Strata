@@ -21097,6 +21097,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IDX_GROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 3493,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8109,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in elastic indexer keys: the main QSA layers' pooled indexer rows (fp32, one row per 4 cells) get a VMM range for the whole --max-context but physical memory only for the cells the requests reach, in the elastic K/V's registry (kvg_ensure grows them from expert-cache slots); works with KV streaming (--kv-resident), where these rows were what --max-context cost in VRAM (q4_lite: 1.25 GiB at 1M cells). Same bits; one GPU, a profile, every expert in RAM",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IGPU_DEFAULTS",
    "backends": [
     "cuda-hip"
