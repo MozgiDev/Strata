@@ -442,6 +442,11 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    // fifth wave: Q4_K, IQ3_S and IQ4_XS as down (Qwen4-35B-A3B UD-Q3_K_XL: IQ3_S / Q4_K, IQ4_XS / Q4_K; UD-IQ3_S: IQ3_XXS / IQ3_S, IQ3_S / IQ4_XS, IQ4_XS / Q4_K)
+    for (const auto& pr : std::vector<std::pair<int, int>>{{21, 12}, {23, 12}, {18, 21}, {21, 23}, {12, 12}, {16, 17}, {17, 22}, {22, 18}, {16, 16}}) {
+        check(pr.first, pr.second, 512, 256, s, rng);
+        check(pr.first, pr.second, 2048, 512, s, rng);
+    }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
