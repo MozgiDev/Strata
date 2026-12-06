@@ -329,6 +329,7 @@ protected:
 /// source to `warm` the rest, so their pages are on the way while layer l computes.  A prediction only warms pages:
 /// it never changes which experts are computed or how.
 struct ForesightSwap;
+class ArenaExpertSource;
 class RouterLookahead {
 public:
     RouterLookahead() = default;
@@ -342,6 +343,9 @@ public:
     /// (ForesightSwap::predict), which copies them to VRAM ahead of the layer.  nullptr detaches it (waits for a
     /// prediction in progress), so the swap space can be destroyed first.
     void set_foresight(ForesightSwap* fs);
+    /// STRATA_L3_WARM=1 (pool.hpp's l3_warm_publish): the next layer's predicted misses also go to the CPU pool's warm
+    /// board, best first, up to `cap_bytes`, read by the parked workers into L2 / L3.  Pinned-RAM arena sources only.
+    bool enable_l3_warm(uint64_t cap_bytes);
     /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never waits: a
     /// prediction still running for an earlier layer makes this one skip.
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
@@ -376,6 +380,8 @@ private:
     bool has_res_ = false;
     uint64_t sub_gen_ = 0;
     ForesightSwap* fs_ = nullptr;    ///< (under mu_)
+    ArenaExpertSource* l3_arena_ = nullptr;   ///< STRATA_L3_WARM: set by enable_l3_warm
+    uint64_t l3_cap_ = 0;
     std::vector<float> x_;           ///< pending activation buffer (overwritten by submit() without dropping!)
     std::vector<float> work_x_;      ///< worker's active copy while busy_ == true
     std::atomic<int64_t> predicted_{0}, skipped_{0};

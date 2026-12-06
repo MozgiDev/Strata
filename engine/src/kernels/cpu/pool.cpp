@@ -42,6 +42,72 @@
 
 namespace strata::kernels::cpu {
 
+// ---- STRATA_L3_WARM (pool.hpp): the board the look-ahead thread publishes and the parked workers read.  Two slots,
+// written alternately: a worker reads slot g & 1 while the next publish goes to the other one, and a slot is only
+// rewritten two publishes later (a layer apart, hundreds of microseconds; a chunk takes a few).  A worker that finds
+// the generation moved past g + 1 after reading a range drops it without touching it.
+namespace {
+constexpr int kWarmMax = 64;
+constexpr uint64_t kWarmChunk = 32 * 1024;
+struct WarmSlot {
+    WarmRange r[kWarmMax];
+    uint64_t pre[kWarmMax + 1] = {};   // byte offset of each range in the slot's total
+    int n = 0;
+    alignas(64) std::atomic<uint64_t> next{0};   // the next unclaimed byte
+};
+struct alignas(64) WarmBoard {
+    std::atomic<uint64_t> gen{0};   // publishes so far; the current slot is gen & 1 (0: nothing published)
+    WarmSlot slot[2];
+    alignas(64) std::atomic<uint64_t> bytes{0};
+};
+WarmBoard g_warm;
+bool warm_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_L3_WARM"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
+    return on;
+}
+/// One chunk of the current board, if any is left for generation > `done`.  Returns false when there is nothing to
+/// read (and records the generation as done), true after reading a chunk.
+bool warm_step(uint64_t& done) {
+    const uint64_t g = g_warm.gen.load(std::memory_order_acquire);
+    if (g == 0 || g == done) return false;
+    WarmSlot& s = g_warm.slot[g & 1];
+    const uint64_t off = s.next.fetch_add(kWarmChunk, std::memory_order_relaxed);
+    const int n = s.n;
+    if (n <= 0 || off >= s.pre[n]) { done = g; return false; }
+    int i = 0;
+    while (i + 1 < n && s.pre[i + 1] <= off) ++i;
+    const uint8_t* p = s.r[i].p + (off - s.pre[i]);
+    const uint64_t len = std::min<uint64_t>(kWarmChunk, s.pre[i + 1] - off);
+    if (g_warm.gen.load(std::memory_order_acquire) > g + 1 || p == nullptr) { done = g; return false; }   // slot rewritten
+    // one load a cache line: the line comes into L1 / L2 and, evicted from there, stays in the CCD's L3
+    uint64_t acc = 0;
+    for (uint64_t b = 0; b < len; b += 64) acc ^= *(const volatile uint64_t*) (p + b);
+    static volatile uint64_t sink;
+    sink = acc;
+    g_warm.bytes.fetch_add(len, std::memory_order_relaxed);
+    return true;
+}
+}  // namespace
+
+bool l3_warm_on() { return warm_env(); }
+void l3_warm_publish(const WarmRange* r, int n) {
+    if (!warm_env()) return;
+    n = (std::max)(0, (std::min)(n, kWarmMax));
+    const uint64_t g = g_warm.gen.load(std::memory_order_relaxed) + 1;
+    WarmSlot& s = g_warm.slot[g & 1];
+    s.n = 0;
+    s.pre[0] = 0;
+    for (int i = 0; i < n; ++i) {
+        s.r[i] = r[i];
+        s.pre[i + 1] = s.pre[i] + r[i].n;
+    }
+    s.n = n;
+    s.next.store(0, std::memory_order_relaxed);
+    g_warm.gen.store(g, std::memory_order_release);
+}
+uint64_t l3_warm_bytes() { return g_warm.bytes.load(std::memory_order_relaxed); }
+uint64_t l3_warm_publishes() { return g_warm.gen.load(std::memory_order_relaxed); }
+
 namespace {
 #if defined(__linux__) && defined(__GLIBC__)
 // The stall report (issue #29, #35) can show where every pool thread is: each one is sent SIGUSR2, and its handler writes its own call stack ("module(+offset) [address]", what
@@ -1125,6 +1191,8 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
+    uint64_t warm_done = 0;   // STRATA_L3_WARM: the last board generation this worker found empty
+    const bool warm = warm_env();
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
@@ -1162,6 +1230,9 @@ void ExpertPool::worker(int id) {
             } else
 #endif
             {
+                // STRATA_L3_WARM: a chunk of the next layer's predicted misses instead of a pause (epoch_ is checked
+                // again before every chunk, so a published batch waits at most one chunk)
+                if (warm && warm_step(warm_done)) continue;
                 strata_cpu_pause();
                 if ((++spins & 1023u) != 0) continue;
             }

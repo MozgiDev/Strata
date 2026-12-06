@@ -181,6 +181,23 @@ struct NumaSplitPlan {
 /// pool exists or the split is off.
 const NumaSplitPlan& active_numa_split();
 
+/// STRATA_L3_WARM=1 (opt-in): the CPU cache warm-up of the next layer's predicted misses.  In a hybrid decode the pool
+/// computes a layer's missed experts from RAM while the GPU waits, then idles while the GPU runs the next layer's
+/// attention and router.  The router look-ahead (RouterLookahead) predicts that layer's experts from this layer's MoE
+/// input and publishes the predicted misses' blobs here; the parked workers read them in 32 KiB chunks between their
+/// checks for new work, so the ones the layer really routes are in L2 / L3 when it asks.  Only reads: the results do
+/// not change.  A worker drops the warm-up the moment its next batch is published.
+struct WarmRange {
+    const uint8_t* p = nullptr;
+    uint64_t n = 0;
+};
+/// The look-ahead thread: replace the board with these ranges (at most 64, in the order they should be read).
+void l3_warm_publish(const WarmRange* r, int n);
+bool l3_warm_on();
+/// Bytes the workers have read for the board (all publishes), and the publishes.
+uint64_t l3_warm_bytes();
+uint64_t l3_warm_publishes();
+
 class ExpertPool {
 public:
     /// `n_workers <= 0` means "every physical core except the first".  Workers are pinned to physical cores

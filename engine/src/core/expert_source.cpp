@@ -3582,6 +3582,12 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     return true;
 }
 
+bool RouterLookahead::enable_l3_warm(uint64_t cap_bytes) {
+    l3_arena_ = dynamic_cast<ArenaExpertSource*>(src_);
+    l3_cap_ = cap_bytes;
+    return l3_arena_ != nullptr && strata::kernels::cpu::l3_warm_on();
+}
+
 void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res) {
     if (layer + 1 >= (int64_t) routers_.size() || n_tok <= 0 || x == nullptr) return;
     {
@@ -3816,6 +3822,24 @@ void RouterLookahead::run() {
             for (int64_t i = 0; i < 3 * words_; ++i)
                 pmask_[(size_t) (layer * 3 * words_ + i)].store(sm[(size_t) i], std::memory_order_relaxed);
             pstamp_[(size_t) layer].store(sgen + 1, std::memory_order_release);
+        }
+        if (l3_arena_ != nullptr && dj == 0 && !want.empty()) {   // STRATA_L3_WARM: best guesses first, up to the cap
+            std::vector<size_t> ord(want.size());
+            for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+            std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return wconf[a] > wconf[b]; });
+            strata::kernels::cpu::WarmRange rr[64];
+            int m = 0;
+            uint64_t tot = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (const size_t i : ord) {
+                if (m == 64 || tot >= l3_cap_) break;
+                const uint8_t* p = l3_arena_->blob_at(layer, (int64_t) want[i]);
+                const uint64_t b = lay.blob_bytes(layer);
+                if (p == nullptr || b == 0) continue;
+                rr[m++] = {p, b};
+                tot += b;
+            }
+            strata::kernels::cpu::l3_warm_publish(rr, m);
         }
         if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
         else src_->warm(layer, want.data(), (int64_t) want.size());

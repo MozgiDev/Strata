@@ -10719,7 +10719,9 @@ int main(int argc, char** argv) {
                           [] { const char* v = std::getenv("STRATA_FS_AHEAD"); return v == nullptr || std::atoi(v) != 0; }();
     // STRATA_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing
     const bool la_stats = srcp != nullptr && [] { const char* v = std::getenv("STRATA_LOOKAHEAD_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
+    // STRATA_L3_WARM=1: the look-ahead also runs on the pinned-RAM arena, where it fills the CPU pool's warm board (pool.hpp)
+    const bool l3w = srcp != nullptr && strata::kernels::cpu::l3_warm_on();
+    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats || l3w) &&
         (la_env == nullptr || std::atoi(la_env) != 0)) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
@@ -10737,15 +10739,23 @@ int main(int argc, char** argv) {
             ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
         }
         const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
-        if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? std::atoi(kv) : 10, srcp, err, fs_ahead || la_stats)) {
+        if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? std::atoi(kv) : 10, srcp, err, fs_ahead || la_stats || l3w)) {
             drive.d.lookahead = &lookahead;
             if (la_stats) lookahead.enable_stats(g.n_layers);
+            if (l3w) {
+                const char* mb = std::getenv("STRATA_L3_WARM_MB");
+                const uint64_t cap = (uint64_t) (mb != nullptr && std::atoll(mb) > 0 ? std::atoll(mb) : 20) << 20;
+                const bool w = lookahead.enable_l3_warm(cap);
+                std::fprintf(stderr, "strata generate: STRATA_L3_WARM %s (the next layer's predicted misses, up to %llu MiB, read into the "
+                                     "CPU caches by the parked pool workers)\n", w ? "on" : "off: the experts are not in a pinned-RAM arena",
+                             (unsigned long long) (cap >> 20));
+            }
             if (const char* dv = std::getenv("STRATA_IO_PREFETCH_DEPTH"); dv != nullptr && std::atoi(dv) > 0)
                 lookahead.set_depth(std::atoi(dv));
             else if (srcp == &src && (src.io_prefetch() || o.ssd_experts))
                 lookahead.set_depth(2);
             la_started = true;
-            if (srcp == &src && gpu_holds_all && !la_asked && !fs_ahead && !la_stats) {   // started, but not attached while nothing is read
+            if (srcp == &src && gpu_holds_all && !la_asked && !fs_ahead && !la_stats && !l3w) {   // started, but not attached while nothing is read
                 drive.d.lookahead = nullptr;
                 std::fprintf(stderr, "strata generate: routing-aware prefetch off (every expert is in the GPU caches; STRATA_LOOKAHEAD=1 runs it)\n");
             } else
@@ -24120,6 +24130,14 @@ int main(int argc, char** argv) {
                                  (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                }
+                if (strata::kernels::cpu::l3_warm_on()) {   // STRATA_L3_WARM: what the parked workers read this request
+                    static uint64_t wb0 = 0, wp0 = 0;
+                    const uint64_t wb = strata::kernels::cpu::l3_warm_bytes(), wp = strata::kernels::cpu::l3_warm_publishes();
+                    std::fprintf(stderr, "strata decode L3 warm: %.1f MiB read for %llu predictions, %.2f MiB a window\n",
+                                 (double) (wb - wb0) / 1048576.0, (unsigned long long) (wp - wp0), (double) (wb - wb0) / 1048576.0 / w);
+                    wb0 = wb;
+                    wp0 = wp;
                 }
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
