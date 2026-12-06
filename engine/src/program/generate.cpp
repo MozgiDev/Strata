@@ -1653,6 +1653,7 @@ struct Drive {
     strata::core::FileExpertSource* l3_src = nullptr;
     const strata::core::ArenaExpertSource* l3_arena = nullptr;
     int l3_top = 4;
+    int l3_k = 0;   ///< STRATA_L3_PF_K: the rank depth of the votes (0: the routed k)
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -1702,7 +1703,7 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         q.n_expert = (int) t->d.n_expert;
         q.n_embd = (int) (t->l3_routers[(size_t) nl].size() / (size_t) t->d.n_expert);
         q.nt = (int) n_tok;
-        q.k = (int) k;
+        q.k = t->l3_k > 0 ? t->l3_k : (int) k;
         q.top = t->l3_top;
         q.fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
         strata::core::FileExpertSource* fsrc = t->l3_src;
@@ -10744,7 +10745,8 @@ int main(int argc, char** argv) {
             if (la_stats) lookahead.enable_stats(g.n_layers);
             if (l3w) {
                 const char* mb = std::getenv("STRATA_L3_WARM_MB");
-                const uint64_t cap = (uint64_t) (mb != nullptr && std::atoll(mb) > 0 ? std::atoll(mb) : 20) << 20;
+                // 0: the predictor runs and publishes nothing (what the look-ahead alone costs)
+                const uint64_t cap = (uint64_t) (mb != nullptr && mb[0] != '\0' && std::atoll(mb) >= 0 ? std::atoll(mb) : 20) << 20;
                 const bool w = lookahead.enable_l3_warm(cap);
                 std::fprintf(stderr, "strata generate: STRATA_L3_WARM %s (the next layer's predicted misses, up to %llu MiB, read into the "
                                      "CPU caches by the parked pool workers)\n", w ? "on" : "off: the experts are not in a pinned-RAM arena",
@@ -10924,13 +10926,16 @@ int main(int argc, char** argv) {
         size_t fb_pf = 0, tb_pf = 0;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
-        const bool want_static = want_pf || (st_env != nullptr && std::atoi(st_env) != 0);
+        // STRATA_L3_PF=2: the same prefetch without the static slices (pool.hpp set_prefetch_dynamic)
+        const bool pf_dyn = want_pf && pf_env != nullptr && std::atoi(pf_env) == 2;
+        const bool want_static = (want_pf && !pf_dyn) || (st_env != nullptr && std::atoi(st_env) != 0);
+        if (pf_dyn && !o.no_pool && strata::kernels::cpu::expert_layout().native) pool.set_prefetch_dynamic(true);
         if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
             pool.set_static_slices(true);
             std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
                          pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
         }
-        if (want_pf && pool.static_slices()) {
+        if (want_pf && (pool.static_slices() || pool.prefetch_dynamic())) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -10948,8 +10953,14 @@ int main(int argc, char** argv) {
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
                 if (const char* v = std::getenv("STRATA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
-                std::fprintf(stderr, "strata generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
-                             drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
+                else if (pool.prefetch_dynamic()) drive.l3_top = 16;   // read best first until the next batch stops it
+                if (const char* v = std::getenv("STRATA_L3_PF_K")) drive.l3_k = std::max(0, std::min((int) g.n_expert, std::atoi(v)));
+                else if (pool.prefetch_dynamic()) drive.l3_k = 10;
+                std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts (votes over the "
+                                     "tokens' top %d), %lld MiB of routers in RAM\n",
+                             pool.prefetch_dynamic() ? " (dynamic: whole blobs from a shared counter, the host drains too)" : "",
+                             drive.l3_top, drive.l3_k > 0 ? drive.l3_k : (int) g.n_expert_used,
+                             (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
             } else {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
@@ -24130,6 +24141,13 @@ int main(int argc, char** argv) {
                                  (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                }
+                if (pool.prefetch_dynamic()) {   // STRATA_L3_PF=2: what the parked workers read this request
+                    static uint64_t pb0 = 0;
+                    const uint64_t pb = pool.prefetch_bytes();
+                    std::fprintf(stderr, "strata decode L3 prefetch: %.1f MiB read, %.2f MiB a window\n", (double) (pb - pb0) / 1048576.0,
+                                 (double) (pb - pb0) / 1048576.0 / w);
+                    pb0 = pb;
                 }
                 if (strata::kernels::cpu::l3_warm_on()) {   // STRATA_L3_WARM: what the parked workers read this request
                     static uint64_t wb0 = 0, wp0 = 0;

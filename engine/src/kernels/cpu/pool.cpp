@@ -1767,9 +1767,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 }
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
-    if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    if ((!static_slices_ && !pf_dyn_) || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
     wait_parked("before a prefetch");
     pfq_ = q;
+    pf_next_.store(0, std::memory_order_relaxed);
     pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
     pf_res_.assign(res_row, res_row + q.n_expert);
     pf_logits_.resize((size_t) q.nt * (size_t) q.n_expert);
@@ -1871,6 +1872,27 @@ void ExpertPool::prefetch_task(int j) {
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker
     const NativeFmt& f = q.fmt;
+    if (pf_dyn_ && !static_slices_) {
+        // STRATA_L3_PF=2: the whole picked blobs, best first, in 32 KiB chunks from one shared counter; one load a line
+        constexpr uint64_t kChunk = 32 * 1024;
+        const uint64_t per = (uint64_t) ((f.bytes + kChunk - 1) / kChunk);
+        uint64_t got = 0, sum = 0;
+        if (per > 0)
+            for (;;) {
+                if (stop()) break;
+                const uint64_t c = pf_next_.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t p = c / per;
+                if (p >= (uint64_t) np) break;
+                const uint8_t* b = q.blob(picks[p]);
+                if (b == nullptr) continue;
+                const uint64_t off = (c % per) * kChunk, len = (std::min)((uint64_t) f.bytes - off, kChunk);
+                for (uint64_t i = 0; i < len; i += 64) sum ^= *(const volatile uint64_t*) (b + off + i);
+                got += len;
+            }
+        pf_bytes_.fetch_add(got, std::memory_order_relaxed);
+        pf_sink_.fetch_add(sum & 1, std::memory_order_relaxed);
+        return;
+    }
     const int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
     const int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
     uint64_t acc = 0;

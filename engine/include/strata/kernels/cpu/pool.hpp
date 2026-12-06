@@ -286,6 +286,13 @@ public:
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
+    /// STRATA_L3_PF=2 (opt-in): the same prediction, read by the workers in 32 KiB chunks of the whole picked blobs from a
+    /// shared counter instead of static slices, so the row phases keep the dynamic split and the host thread drains too
+    /// (with few workers the static slices cost more than the prefetch gains).  The picked blobs land in the shared L3.
+    void set_prefetch_dynamic(bool on) { pf_dyn_ = on && n_ > 1; }
+    bool prefetch_dynamic() const { return pf_dyn_; }
+    /// Bytes the prefetch has read (STRATA_L3_PF=2 only), all batches.
+    uint64_t prefetch_bytes() const { return pf_bytes_.load(std::memory_order_relaxed); }
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -346,6 +353,9 @@ private:
     std::vector<float> pf_x_, pf_logits_;
     std::vector<int32_t> pf_res_;
     std::atomic<uint64_t> pf_sink_{0};   // keeps the prefetch reads
+    bool pf_dyn_ = false;                  // STRATA_L3_PF=2
+    alignas(64) std::atomic<uint64_t> pf_next_{0};   // the next unclaimed 32 KiB chunk of the picked blobs (pf_dyn_)
+    std::atomic<uint64_t> pf_bytes_{0};
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
