@@ -273,11 +273,14 @@ inline void q80_prep(const void* const* act, int nt, int nb, float* yd) {
 
 }  // namespace
 
+#include "kq_k56_avx512.inc"   // Q5_K / Q6_K rows (opt-in STRATA_CPU_AVX512=1, routed below)
+
 // (kq512_supported is native_expert.cpp's, next to kq256_supported: an answer that is only a comparison must not come from a wide-ISA file, #795)
 
 void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     const int nb = n / QK_K;
+    if ((type == 13 || type == 14) && nb <= kMaxNbK && n % QK_K == 0) { k56_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
     if (type != 12 || nb > kMaxNbK) {
         kq256_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
         return;
@@ -304,6 +307,7 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    if ((type == 13 || type == 14) && n / QK_K <= kMaxNbK && n % QK_K == 0) { k56_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
     if (type == 12) {
         const int nb = n / QK_K;
         if (nb > kMaxNbK) { kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
