@@ -107,6 +107,14 @@
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
 
+#if defined(STRATA_CCF_BUILT)   // combine_mapped.cu (STRATA_CCF=1): copy_rows_from_mapped + moe_hit_add + combine in one launch
+namespace strata::kernels {
+bool native_moe_combine_mapped(const float* mapped, const float* hits, const int32_t* dst, const int32_t* count,
+                               const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                               int n_tok, void* stream);
+}
+#endif
+
 #if defined(STRATA_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
 namespace strata::metal_engine {
@@ -3291,6 +3299,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
+        bool ccf = false;   // STRATA_CCF took this group (dev_hits path): no copy, no moe_hit_add, the fused combine
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -3313,6 +3322,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
             stamp(l, 23, grp);
+#if defined(STRATA_CCF_BUILT)   // STRATA_CCF=1: the combine below reads the CPU rows and the hits where they are
+            static const bool ccf_env = [] { const char* v = std::getenv("STRATA_CCF"); return v != nullptr && v[0] == '1'; }();
+            ccf = ccf_env && !fuse_rows && !remote_opt_ && dec_batch && n > 1 && !sg_gated_[grp] && native_moe_combine_enabled() &&
+                  native_moe_combine_hits_supported(parts_out, shared_ + tb * N, bo_ + tb * N, N, K, n) &&
+                  ((((uintptr_t) (m_ymiss_ + (size_t) tb * K * N)) | (uintptr_t) hit_out) & 15u) == 0;
+            if (ccf) {}
+            else
+#endif
             if (fuse_rows)
                 copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                             p_dst, p_counts + 1, cs);
@@ -3324,7 +3341,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (!hits_in_combine && !ccf) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
@@ -3420,6 +3437,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+#if defined(STRATA_CCF_BUILT)
+        if (ccf) {   // STRATA_CCF: combine_k10_vec4's arithmetic on the mapped CPU rows and 0 + the GPU's hit rows
+            if (!native_moe_combine_mapped(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                           shared_ + tb * N, bo_ + tb * N, N, K, n, cs)) {
+                err = "verify combine (STRATA_CCF): launch failed";
+                return false;
+            }
+        } else
+#endif
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
