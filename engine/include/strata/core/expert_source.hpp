@@ -735,6 +735,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
 
+/// STRATA_LAYER_MISS_STATS=1: cumulative CPU-served experts of `layer` (the return) and the windows that reached it (*windows).
+bool layer_miss_stats_on();
+uint64_t layer_miss_stats_get(int layer, uint64_t* windows, uint64_t* pf_hits = nullptr, uint64_t* pf_pred = nullptr);
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);
 

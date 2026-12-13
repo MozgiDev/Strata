@@ -5519,10 +5519,31 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+namespace {
+// STRATA_LAYER_MISS_STATS=1: per layer, the experts the CPU pool served (jobs of expert_pool_dispatch_multi) and the windows seen; cumulative.
+constexpr int kMissStatLayers = 64;
+std::atomic<uint64_t> g_layer_misses[kMissStatLayers];
+std::atomic<uint64_t> g_layer_windows[kMissStatLayers];
+std::atomic<uint64_t> g_layer_pf_hits[kMissStatLayers];   // of the misses, those the L3 prefetch had read (ExpertPool::prefetched)
+std::atomic<uint64_t> g_layer_pf_pred[kMissStatLayers];   // of the misses, those among the prefetch's picks, read or not (ExpertPool::predicted)
+}  // namespace
+bool layer_miss_stats_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_LAYER_MISS_STATS"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+uint64_t layer_miss_stats_get(int layer, uint64_t* windows, uint64_t* pf_hits, uint64_t* pf_pred) {
+    if (layer < 0 || layer >= kMissStatLayers) { if (windows) *windows = 0; if (pf_hits) *pf_hits = 0; if (pf_pred) *pf_pred = 0; return 0; }
+    if (windows) *windows = g_layer_windows[layer].load(std::memory_order_relaxed);
+    if (pf_hits) *pf_hits = g_layer_pf_hits[layer].load(std::memory_order_relaxed);
+    if (pf_pred) *pf_pred = g_layer_pf_pred[layer].load(std::memory_order_relaxed);
+    return g_layer_misses[layer].load(std::memory_order_relaxed);
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
+    if (layer_miss_stats_on() && d.layers >= 0 && d.layers < kMissStatLayers) g_layer_windows[d.layers].fetch_add(1, std::memory_order_relaxed);
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
@@ -5954,6 +5975,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     return;
                 }
                 jo = (int16_t) njobs++;
+                if (layer_miss_stats_on() && d.layers >= 0 && d.layers < kMissStatLayers) {
+                    g_layer_misses[d.layers].fetch_add(1, std::memory_order_relaxed);
+                    if (d.pool != nullptr && d.pool->prefetched((int) e)) g_layer_pf_hits[d.layers].fetch_add(1, std::memory_order_relaxed);
+                    if (d.pool != nullptr && d.pool->predicted((int) e)) g_layer_pf_pred[d.layers].fetch_add(1, std::memory_order_relaxed);
+                }
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;

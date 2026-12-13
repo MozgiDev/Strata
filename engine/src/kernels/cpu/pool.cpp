@@ -1782,6 +1782,28 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_epoch_ = begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
 }
 
+bool ExpertPool::prefetched(int e) const {
+    const int np = pf_np_.load(std::memory_order_acquire);
+    if (np <= 0) return false;
+    int nread = np;
+    if (pf_dyn_ && !static_slices_) {   // STRATA_L3_PF=2: only the blobs claimed in full count (32 KiB chunks from one counter)
+        const uint64_t per = (uint64_t) ((pfq_.fmt.bytes + 32 * 1024 - 1) / (32 * 1024));
+        if (per == 0) return false;
+        const uint64_t done = pf_next_.load(std::memory_order_relaxed) / per;
+        nread = (int) (std::min)((uint64_t) np, done);
+    }
+    for (int p = 0; p < nread; ++p)
+        if (pf_picks_[p] == e) return true;
+    return false;
+}
+
+bool ExpertPool::predicted(int e) const {
+    const int np = pf_np_.load(std::memory_order_acquire);
+    for (int p = 0; p < np; ++p)
+        if (pf_picks_[p] == e) return true;
+    return false;
+}
+
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
@@ -1868,6 +1890,10 @@ void ExpertPool::prefetch_task(int j) {
         if (best < 0) break;
         picks[np++] = best;
         votes[(size_t) best] = 0;
+    }
+    if (j == 0) {   // the picks for the host's diagnostic (prefetched): every worker computed the same list
+        for (int p = 0; p < np; ++p) pf_picks_[p] = picks[p];
+        pf_np_.store(np, std::memory_order_release);
     }
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker

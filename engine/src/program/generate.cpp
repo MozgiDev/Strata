@@ -24142,6 +24142,21 @@ int main(int argc, char** argv) {
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
                 }
+                if (strata::core::layer_miss_stats_on()) {   // STRATA_LAYER_MISS_STATS=1: CPU-served experts per layer-window (cumulative)
+                    std::fprintf(stderr, "strata generate: layer misses/window:");
+                    double tot = 0;
+                    uint64_t misses = 0, pfh = 0, pfp = 0;
+                    for (int li = 0; li < (int) g.n_layers && li < 64; ++li) {
+                        uint64_t lw = 0, lp = 0, lq = 0;
+                        const uint64_t lm = strata::core::layer_miss_stats_get(li, &lw, &lp, &lq);
+                        misses += lm; pfh += lp; pfp += lq;
+                        const double av = lw > 0 ? (double) lm / (double) lw : 0.0;
+                        tot += av;
+                        std::fprintf(stderr, " %.1f", av);
+                    }
+                    std::fprintf(stderr, " | total %.2f/window | L3 prefetch had read %.1f%% of the misses, predicted %.1f%%\n", tot,
+                                 misses ? 100.0 * (double) pfh / (double) misses : 0.0, misses ? 100.0 * (double) pfp / (double) misses : 0.0);
+                }
                 if (pool.prefetch_dynamic()) {   // STRATA_L3_PF=2: what the parked workers read this request
                     static uint64_t pb0 = 0;
                     const uint64_t pb = pool.prefetch_bytes();

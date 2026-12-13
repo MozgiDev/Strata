@@ -352,6 +352,15 @@ private:
     L3Prefetch pfq_;
     std::vector<float> pf_x_, pf_logits_;
     std::vector<int32_t> pf_res_;
+    int pf_picks_[16] = {};                // the last prefetch's picks, best first (written by worker 0 before pf_np_)
+    std::atomic<int> pf_np_{0};
+public:
+    /// STRATA_LAYER_MISS_STATS: was expert `e` among the last prefetch's picks whose blob the workers had claimed in full
+    /// (STRATA_L3_PF=2) or read their slices of (static slices) when the next batch stopped it?  A diagnostic read by the host.
+    bool prefetched(int e) const;
+    /// The same for any pick of the last prefetch, read or not (the predictor's recall apart from the read budget).
+    bool predicted(int e) const;
+private:
     std::atomic<uint64_t> pf_sink_{0};   // keeps the prefetch reads
     bool pf_dyn_ = false;                  // STRATA_L3_PF=2
     alignas(64) std::atomic<uint64_t> pf_next_{0};   // the next unclaimed 32 KiB chunk of the picked blobs (pf_dyn_)
