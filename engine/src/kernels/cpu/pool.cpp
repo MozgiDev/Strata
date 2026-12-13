@@ -65,6 +65,20 @@ bool warm_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_L3_WARM"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
     return on;
 }
+// STRATA_L3_PF_STOP_KIB=N (opt-in, N in 1..16, a power of two): under STRATA_L3_PF=2 a worker reading a 32 KiB chunk of
+// the next layer's predicted blobs also looks at the abort flag every N KiB inside the chunk, so the next batch's
+// wait_parked (on the GPU's critical path: the layer's doorbell is raised after the pool returns) waits for at most
+// N KiB of reading per worker instead of up to the whole chunk.  Reads only: no result changes.  0 / unset: per chunk.
+uint64_t pf_stop_bytes() {
+    static const uint64_t b = [] {
+        const char* v = std::getenv("STRATA_L3_PF_STOP_KIB");
+        const long n = v != nullptr ? std::atol(v) : 0;
+        if (n <= 0 || n >= 32 || (n & (n - 1)) != 0) return (uint64_t) 0;
+        std::fprintf(stderr, "strata: STRATA_L3_PF_STOP_KIB: the L3 prefetch checks for the next batch every %ld KiB\n", n);
+        return (uint64_t) n * 1024;
+    }();
+    return b;
+}
 /// One chunk of the current board, if any is left for generation > `done`.  Returns false when there is nothing to
 /// read (and records the generation as done), true after reading a chunk.
 bool warm_step(uint64_t& done) {
@@ -1903,6 +1917,7 @@ void ExpertPool::prefetch_task(int j) {
         constexpr uint64_t kChunk = 32 * 1024;
         const uint64_t per = (uint64_t) ((f.bytes + kChunk - 1) / kChunk);
         uint64_t got = 0, sum = 0;
+        const uint64_t stop_step = pf_stop_bytes();   // STRATA_L3_PF_STOP_KIB (0: the abort is checked per chunk only)
         if (per > 0)
             for (;;) {
                 if (stop()) break;
@@ -1912,8 +1927,18 @@ void ExpertPool::prefetch_task(int j) {
                 const uint8_t* b = q.blob(picks[p]);
                 if (b == nullptr) continue;
                 const uint64_t off = (c % per) * kChunk, len = (std::min)((uint64_t) f.bytes - off, kChunk);
-                for (uint64_t i = 0; i < len; i += 64) sum ^= *(const volatile uint64_t*) (b + off + i);
-                got += len;
+                if (stop_step == 0) {
+                    for (uint64_t i = 0; i < len; i += 64) sum ^= *(const volatile uint64_t*) (b + off + i);
+                    got += len;
+                } else {
+                    uint64_t i = 0;
+                    for (; i < len; i += 64) {
+                        if (i != 0 && (i & (stop_step - 1)) == 0 && stop()) break;
+                        sum ^= *(const volatile uint64_t*) (b + off + i);
+                    }
+                    got += i;
+                    if (i < len) break;   // stopped inside the chunk: the next batch is waiting
+                }
             }
         pf_bytes_.fetch_add(got, std::memory_order_relaxed);
         pf_sink_.fetch_add(sum & 1, std::memory_order_relaxed);
