@@ -1043,6 +1043,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME hc_q8_wide_parity COMMAND hc_q8_wide_parity)
   set_tests_properties(hc_q8_wide_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+  # STRATA_Q6_SM60: the Q6_K head rewritten in place and its Pascal GEMV, bitwise vs the GGUF-layout kernels (T = 1..8, the
+  # MTP draft subset, a graph replay, the way back); without --small also the 248320 x 2048 head, timed old vs new
+  add_executable(q6_sm60_parity tests/cuda/q6_sm60_parity.cpp)
+  target_include_directories(q6_sm60_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(q6_sm60_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME q6_sm60_parity COMMAND q6_sm60_parity --small)
+  set_tests_properties(q6_sm60_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q6_sm60.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -2978,6 +2979,51 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     launch_check();
     return true;
 }
+
+// ============================ STRATA_Q6_SM60=1: the Q6_K head rewritten in place for Pascal (opt-in) ============================
+// q6_sm60.cuh: the same bytes permuted inside each 8-block chunk of a row (no copy, +0 VRAM), read by 16-byte loads, one
+// warp a row; every output is bitwise native_q6_k_mmvq's (q6_sm60_parity).  Registered matrices: the head this file
+// rewrote (native_q6_k_sm60_repack) and the MTP draft head, a row subset gathered from it (native_q6_k_pack).
+bool q6_sm60_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q6_SM60");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#endif
+}
+struct Q6Sm60 { int n_in, n_out; bool repacked; };   // repacked: rewritten here; else rows gathered from such a matrix
+std::unordered_map<const void*, Q6Sm60>& q6_sm60_registry() {
+    static std::unordered_map<const void*, Q6Sm60> registry;
+    return registry;
+}
+#if !defined(__HIPCC__)
+#include "q6_sm60.cuh"
+#endif
+// true: the call was a registered (rewritten) matrix's and is launched here; false: not one, the caller goes on
+bool q6_sm60_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIPCC__)
+    (void) weights; (void) x_q8_1; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    return false;
+#else
+    if (!q6_sm60_on()) return false;
+    auto& registry = q6_sm60_registry();
+    if (registry.empty()) return false;
+    const auto found = registry.find(weights);
+    if (found == registry.end()) return false;
+    if (n_in != found->second.n_in || n_out <= 0 || n_out > found->second.n_out || ncols < 1)
+        throw std::invalid_argument("STRATA_Q6_SM60: a call on a rewritten Q6_K matrix with another shape");
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    q6sm60::launch(weights, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream));
+    launch_check();
+    return true;
+#endif
+}
 } // namespace
 
 bool native_q8_0_packed_enabled() {
@@ -3147,10 +3193,34 @@ bool native_q6_k_packed_enabled() {
         const char* v = std::getenv("STRATA_Q6_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
     }();
-    return enabled;
+    return enabled || q6_sm60_on();   // STRATA_Q6_SM60=1 too: the head stays in VRAM, unsplit, and the MTP subset registers
 }
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
+    if (q6_sm60_on()) {
+        // STRATA_Q6_SM60=1 (it wins over STRATA_Q6_PACKED): the caller is the MTP drafter, whose draft head is a row subset
+        // gathered from the output head - already the rewritten layout when the head was rewritten (rows are self-contained)
+        auto& registry = q6_sm60_registry();
+        if (!weights) return false;
+        if (registry.count(weights)) return true;
+        bool from_head = false;
+        for (const auto& e : registry) from_head = from_head || (e.second.repacked && e.second.n_in == n_in);
+        if (!from_head) {
+            std::fprintf(stderr, "strata q6 sm60: the %s keeps the GGUF kernels (no head of its width was rewritten)\n", what);
+            return false;
+        }
+#if !defined(__HIPCC__)
+        if (!q6sm60::eligible(weights, n_in, n_out)) {
+            std::fprintf(stderr, "strata q6 sm60: ERROR the %s holds rewritten rows but is not 16-byte aligned: its outputs "
+                                 "will be wrong (run without STRATA_Q6_SM60)\n", what);
+            return false;
+        }
+#endif
+        registry[weights] = Q6Sm60{n_in, n_out, false};
+        std::fprintf(stderr, "strata q6 sm60: the %s (%d rows gathered from the rewritten head) reads the same layout\n", what,
+                     n_out);
+        return true;
+    }
     if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
     if (q6_packed_registry().count(weights)) return true;
     const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
@@ -3262,11 +3332,114 @@ bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what
 }
 
 void native_q6_k_unpack(const void* weights) {
+    q6_sm60_registry().erase(weights);   // STRATA_Q6_SM60: nothing owned (the bytes are the caller's allocation)
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;
     cudaFree(found->second.base);
     registry.erase(found);
+}
+
+bool native_q6_k_sm60_enabled() { return q6_sm60_on(); }
+
+bool native_q6_k_sm60_unrepack(void* weights) {
+#if defined(__HIPCC__)
+    (void) weights;
+    return false;
+#else
+    auto& registry = q6_sm60_registry();
+    const auto found = registry.find(weights);
+    if (found == registry.end() || !found->second.repacked) return false;
+    const std::size_t nchunks = std::size_t(found->second.n_out) * std::size_t(found->second.n_in / 2048);
+    q6sm60::repack_kernel<false><<<unsigned((std::min)(nchunks, std::size_t(65535))), 256>>>(static_cast<uint8_t*>(weights), nchunks);
+    const cudaError_t e = cudaDeviceSynchronize();
+    registry.erase(found);
+    if (e != cudaSuccess) { cudaGetLastError(); return false; }
+    return true;
+#endif
+}
+
+bool native_q6_k_sm60_repack(void* weights, int n_in, int n_out, const char* what) {
+#if defined(__HIPCC__)
+    (void) weights; (void) n_in; (void) n_out; (void) what;
+    return false;
+#else
+    if (!q6_sm60_on() || !weights) return false;
+    if (q6_sm60_registry().count(weights)) return true;
+    if (!q6sm60::eligible(weights, n_in, n_out)) {
+        std::fprintf(stderr, "strata q6 sm60: the %s (%d x %d) is not a shape the Pascal Q6_K layout takes (n_in a multiple "
+                             "of 2048, 16-byte aligned); it keeps the GGUF layout\n", what, n_out, n_in);
+        return false;
+    }
+    const std::size_t nchunks = std::size_t(n_out) * std::size_t(n_in / 2048);
+    // load-time self-check, once a process (a head restored by --prefill-head-alias is not checked again;
+    // STRATA_Q6_SM60_CHECK=0 skips it): the GGUF kernels' outputs for a fixed activation at 1 and 4 columns before the
+    // rewrite, this layout's after, compared byte for byte; a difference puts the GGUF bytes back
+    static const bool check = [] { const char* v = std::getenv("STRATA_Q6_SM60_CHECK"); return !(v && v[0] == '0'); }();
+    static bool checked_once = false;
+    constexpr int NCHK = 4;
+    float* xs = nullptr;
+    void* xq = nullptr;
+    float* ya = nullptr;
+    float* yb = nullptr;
+    cudaStream_t s = nullptr;
+    bool checking = check && !checked_once;
+    const std::size_t ybytes = std::size_t(n_out) * (1 + NCHK) * sizeof(float);
+    if (checking && (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess ||
+                     cudaMalloc(&xs, std::size_t(n_in) * NCHK * sizeof(float)) != cudaSuccess ||
+                     cudaMalloc(&xq, native_q8_1_bytes(n_in, NCHK)) != cudaSuccess ||
+                     cudaMalloc(&ya, ybytes) != cudaSuccess || cudaMalloc(&yb, ybytes) != cudaSuccess)) {
+        cudaGetLastError();
+        checking = false;
+    }
+    if (checking) {
+        std::vector<float> hx(std::size_t(n_in) * NCHK);
+        uint32_t st = 0x9E3779B9u;
+        for (float& v : hx) { st = st * 1664525u + 1013904223u; v = float(int(st >> 8) - (1 << 23)) / float(1 << 23); }
+        checking = cudaMemcpy(xs, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+        if (checking) {
+            native_quantize_q8_1(xs, xq, n_in, NCHK, s);
+            native_q6_k_mmvq(weights, xq, ya, n_in, n_out, 1, s);
+            native_q6_k_mmvq(weights, xq, ya + n_out, n_in, n_out, NCHK, s);
+            checking = cudaStreamSynchronize(s) == cudaSuccess;
+        }
+        if (!checking) cudaGetLastError();
+    }
+    q6sm60::repack_kernel<true><<<unsigned((std::min)(nchunks, std::size_t(65535))), 256>>>(static_cast<uint8_t*>(weights), nchunks);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "strata q6 sm60: ERROR rewriting the %s failed: its bytes are undefined\n", what);
+        throw std::runtime_error("STRATA_Q6_SM60: the in-place rewrite failed");
+    }
+    q6_sm60_registry()[weights] = Q6Sm60{n_in, n_out, true};
+    const char* verdict = "self-check skipped";
+    if (checking) {
+        q6_sm60_mmvq(weights, xq, yb, n_in, n_out, 1, s);
+        q6_sm60_mmvq(weights, xq, yb + n_out, n_in, n_out, NCHK, s);
+        std::vector<uint8_t> ha(ybytes), hb(ybytes);
+        const bool read = cudaStreamSynchronize(s) == cudaSuccess &&
+                          cudaMemcpy(ha.data(), ya, ybytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(hb.data(), yb, ybytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (!read || std::memcmp(ha.data(), hb.data(), ybytes) != 0) {
+            cudaGetLastError();
+            native_q6_k_sm60_unrepack(weights);
+            std::fprintf(stderr, "strata q6 sm60: the %s's outputs were NOT bitwise the GGUF kernels' (%s): GGUF layout restored\n",
+                         what, read ? "they differ" : "read failed");
+            cudaFree(xs); cudaFree(xq); cudaFree(ya); cudaFree(yb); cudaStreamDestroy(s);
+            return false;
+        }
+        verdict = "self-check: 1 and 4 columns bitwise the GGUF kernels'";
+        checked_once = true;
+    }
+    if (xs) cudaFree(xs);
+    if (xq) cudaFree(xq);
+    if (ya) cudaFree(ya);
+    if (yb) cudaFree(yb);
+    if (s) cudaStreamDestroy(s);
+    std::fprintf(stderr, "strata q6 sm60: the %s (%d x %d) rewritten in place for the Pascal Q6_K GEMV (+0 MiB; %s)\n", what,
+                 n_out, n_in, verdict);
+    return true;
+#endif
 }
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
@@ -3599,6 +3772,7 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+    if (q6_sm60_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_SM60=1 heads
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -3774,6 +3948,7 @@ static int dense_i8_tc_min_t() {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    if (ggml_type == 14 && q6_sm60_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_SM60=1 heads
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
@@ -4218,6 +4393,11 @@ bool il_arch_ok() {
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
+    // STRATA_Q6_SM60: a Q6_K shape a rewritten matrix has takes native_mmvq (its kernel reads the plain q8_1 blocks), so the
+    // caller skips the interleaved copy it would not read (only a launch saved: native_mmvq is bitwise the same output)
+    if (ggml_type == 14 && q6_sm60_on())
+        for (const auto& e : q6_sm60_registry())
+            if (e.second.n_out == n_out) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
     if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&
@@ -4230,6 +4410,7 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
+    if (ggml_type == 14 && q6_sm60_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // (the plain q8_1 blocks)
     if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;

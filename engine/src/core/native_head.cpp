@@ -4,6 +4,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q6_sm60.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
@@ -222,7 +223,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
         bool discrete = false;
         { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&pr, d) == cudaSuccess) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) cudaGetLastError(); }
-        if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
+        if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr &&
+            (!strata::kernels::native_q6_k_packed_enabled() || strata::kernels::native_q6_k_sm60_enabled())) {   // (STRATA_Q6_SM60 only rewrites a head in VRAM)
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
@@ -259,8 +261,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
+        if (type_ == 14 && strata::kernels::native_q6_k_sm60_enabled()) {   // STRATA_Q6_SM60=1: rewritten in place (+0 VRAM)
+            // (only in VRAM: STRATA_HEAD_HOST's mapped head keeps the GGUF layout; the MTP draft subset, gathered from
+            // this head afterwards, registers itself through native_q6_k_pack - or is refused if this declined)
+            if (host_ == nullptr) strata::kernels::native_q6_k_sm60_repack(weights_, n_in_, n_out_, "output head");
+        } else if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+        }
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
@@ -284,7 +291,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             mf::instance().path("head", "output.weight", true,
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
                                 std::string("type ") + strata::gguf_type_name((uint32_t) type_) +
-                                    (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
+                                    (type_ == 14 && strata::kernels::native_q6_k_sm60_enabled() ? ", rewritten in place (STRATA_Q6_SM60)" :
+                                     type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
                                     (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr ? ", repacked (STRATA_Q8_SM60)" : ""));
         }
         return true;
