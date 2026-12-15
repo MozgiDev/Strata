@@ -2325,6 +2325,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
             }
             pending = false;
+            stamp(l, 15, grp);   // the profile only: layer 1's PLE block ends here (it was counted in "hc0 norm" before)
         }
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
@@ -4768,7 +4769,7 @@ std::string Verifier::profile_by_t_report() {
     if (!prof_on_) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "qkv gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "router+plan", "shared+quant",
+                                          "attention", "gate", "PLE (layer 1)", "out-proj", "router+plan", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up",
                                           "router"};
@@ -4829,7 +4830,7 @@ std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "plan+bell", "shared+quant",
+                                          "attention", "gate", "PLE (layer 1)", "out-proj", "plan+bell", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  hc1 norm", "  hc1 down", "  hc1 up",
                                           "router (proj+topk)"};
@@ -5374,8 +5375,10 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
             if (u1 > 0 && rt > 0) { prof_sum_[kind][33] += rt; prof_sum_[kind][17] -= rt; }
         }
         if (l + 1 < le_) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
-        const double dn = gap(at(l, 27), at(l, 0)), dd = gap(at(l, 28), at(l, 27)), du = gap(at(l, 1), at(l, 28));
+        const double dp = gap(at(l, 15), at(l, 0));   // layer 1's PLE block (0 elsewhere: slot 15 is never stamped there)
+        const double dn = gap(at(l, 27), dp > 0 ? at(l, 15) : at(l, 0)), dd = gap(at(l, 28), at(l, 27)), du = gap(at(l, 1), at(l, 28));
         if (dn > 0 && dd > 0 && du > 0) {   // the split exists: show it split, not twice
+            if (dp > 0) prof_sum_[kind][15] += dp;   // PLE (layer 1), before the read
             prof_sum_[kind][27] += dn;      // hc-read0: norm
             prof_sum_[kind][28] += dd;      //           down
             prof_sum_[kind][29] += du;      //           up (through both halves, as before)
