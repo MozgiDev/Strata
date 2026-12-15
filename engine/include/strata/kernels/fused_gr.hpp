@@ -91,6 +91,12 @@ constexpr int kFusedGrQ8WideMaxT = 5;
 void fused_gr_set_q8_wide(int on);
 bool fused_gr_q8_wide_built();
 long long fused_gr_q8_wide_count();   ///< reads launched on those kernels so far
+/// STRATA_HC_Q8_LEAN=1 (opt-in, CUDA): the Q8_0 read's up kernel with the per-token pointers and the pending write's gate
+/// read once a block and, from 3 tokens, the tokens' sums as one transposed butterfly; with STRATA_HC_Q8_WIDE=1 also
+/// the 2-3 token down with two rows a pass sharing each activation read.  Bitwise the default read (hc_q8_wide_parity).
+/// The test only: on (1) / off (0) for every read, -1 = the environment; the count is the reads whose up ran on it.
+void fused_gr_set_q8_lean(int on);
+long long fused_gr_q8_lean_count();
 /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.
 void fused_gr_v3_pf(int mask);
 /// The bench only: registers / spills / shared memory / resident blocks a multiprocessor of the v3 kernels (T = 4), one line each.

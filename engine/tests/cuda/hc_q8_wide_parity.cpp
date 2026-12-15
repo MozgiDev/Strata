@@ -7,6 +7,8 @@
 // q8_1 image of `mixed` (STRATA_QFUSE), a direct call and a captured graph replayed twice.  R (updated in place),
 // rs, inject and mixed of the two reads must be the same bytes, and the staged kernel must have run for every width
 // up to kFusedGrQ8WideMaxT (wider windows keep the default kernel, so they compare the default read with itself).
+// STRATA_HC_Q8_LEAN (gr_down_q8l_kernel / gr_up_q8l_kernel) the same way, with and without the staged down, every
+// width 1..8; HC_LEAN_GRAPH=1 captures and replays the lean read instead of the staged one.
 //
 //     build/hc_q8_wide_parity [--bench]      --bench also prints a read's wall-clock time per width, both ways (cold weights,
 //                                            host launches included: fused_gr_bench times the kernels alone)
@@ -138,21 +140,37 @@ int main(int argc, char** argv) {
     };
 
     int cases = 0, bad = 0;
-    long long wide_reads = 0, wide_expected = 0;
+    long long wide_reads = 0, wide_expected = 0, lean_reads = 0, lean_expected = 0;
+    // HC_LEAN_GRAPH=1: the graph replays below capture the lean read (default: the staged one, as before)
+    const int lean_graph = std::getenv("HC_LEAN_GRAPH") != nullptr && std::atoi(std::getenv("HC_LEAN_GRAPH")) != 0 ? 1 : 0;
     for (int tt = 1; tt <= T; ++tt)
         for (int mode = 0; mode < 8; ++mode) {
             const int qinj = mode & 1, pend = (mode >> 1) & 1, tail = (mode >> 2) & 1;
             const std::vector<k::FusedGrArgs> a = args_of(tt, qinj, pend, tail);
-            Out o[3];
+            Out o[3], ol[2];
             for (int wide = 0; wide < 2; ++wide) {
                 k::fused_gr_set_q8_wide(wide);
+                k::fused_gr_set_q8_lean(0);
                 const long long n0 = k::fused_gr_q8_wide_count();
                 reset();
                 k::fused_gr_read_multi(a.data(), tt, d_xn, s);
                 o[wide] = read_back();
                 if (wide) { wide_reads += k::fused_gr_q8_wide_count() - n0; wide_expected += tt <= k::kFusedGrQ8WideMaxT; }
             }
-            // the staged read captured in a graph and replayed twice (the engine runs it that way)
+            // STRATA_HC_Q8_LEAN=1, without and with the staged down (the lean down stands in for it at 2-3 tokens)
+            for (int wide = 0; wide < 2; ++wide) {
+                k::fused_gr_set_q8_wide(wide);
+                k::fused_gr_set_q8_lean(1);
+                const long long n0 = k::fused_gr_q8_lean_count();
+                reset();
+                k::fused_gr_read_multi(a.data(), tt, d_xn, s);
+                ol[wide] = read_back();
+                lean_reads += k::fused_gr_q8_lean_count() - n0;
+                ++lean_expected;
+            }
+            k::fused_gr_set_q8_lean(lean_graph);
+            k::fused_gr_set_q8_wide(1);
+            // the staged read (lean_graph: the lean one) captured in a graph and replayed twice (the engine runs it that way)
             cudaGraph_t g = nullptr;
             cudaGraphExec_t gx = nullptr;
             ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "capture");
@@ -176,11 +194,23 @@ int main(int argc, char** argv) {
                             first == 0x5a5a5a5au ? "mixed was not written" : !same(o[0], o[1]) ? "the staged read differs from the default read" : "the graph replay differs");
                 ++bad;
             }
+            for (int wide = 0; wide < 2; ++wide) {
+                ++cases;
+                if (!same(o[0], ol[wide])) {
+                    std::printf("  T=%d q8_inject=%d pending=%d q8_1=%d: the lean read (STRATA_HC_Q8_WIDE=%d) differs from the default read\n", tt, qinj, pend, tail, wide);
+                    ++bad;
+                }
+            }
         }
     // STRATA_TSUM=1 sends the default read to gr_down_q8_fast_kernel, which the staged kernel does not replace: none may run then
     if (const char* ts = std::getenv("STRATA_TSUM"); ts != nullptr && std::atoi(ts) != 0) {
         std::printf("  STRATA_TSUM=%s: the default read takes gr_down_q8_fast_kernel, so the staged kernel must not run\n", ts);
         wide_expected = 0;
+    }
+    if (const char* ts = std::getenv("STRATA_TSUM"); ts != nullptr && std::atoi(ts) != 0) lean_expected = 0;
+    if (lean_reads != lean_expected) {
+        std::printf("  the lean up kernel ran for %lld of the %lld reads it should take\n", lean_reads, lean_expected);
+        ++bad;
     }
     if (wide_reads != wide_expected) {
         std::printf("  the staged kernel ran for %lld of the %lld reads it should take\n", wide_reads, wide_expected);
@@ -202,9 +232,10 @@ int main(int argc, char** argv) {
                 for (auto& x : a) { x.q8_down = c_qd[c]; x.q8_up = c_qu[c]; x.q8_inject = c_qi[c]; x.w_norm = c_wn[c]; }
                 sets.push_back(a);
             }
-            double us[2] = {0, 0};
-            for (int wide = 0; wide < 2; ++wide) {
-                k::fused_gr_set_q8_wide(wide);
+            double us[3] = {0, 0, 0};
+            for (int wide = 0; wide < 3; ++wide) {
+                k::fused_gr_set_q8_wide(wide ? 1 : 0);
+                k::fused_gr_set_q8_lean(wide == 2 ? 1 : 0);
                 reset();
                 for (int i = 0; i < 2 * kSets; ++i) k::fused_gr_read_multi(sets[(size_t) (i % kSets)].data(), tt, d_xn, s);
                 ck(cudaStreamSynchronize(s), "warm-up sync");
@@ -213,10 +244,11 @@ int main(int argc, char** argv) {
                 ck(cudaStreamSynchronize(s), "bench sync");
                 us[wide] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kReads;
             }
-            std::printf("  T=%d: Q8_0 read (down + up, %d weight sets in turn), wall clock of %d calls incl. host launches: %.1f us -> %.1f us\n", tt, kSets, kReads, us[0], us[1]);
+            std::printf("  T=%d: Q8_0 read (down + up, %d weight sets in turn), wall clock of %d calls incl. host launches: %.1f us -> %.1f us (staged) -> %.1f us (lean)\n", tt, kSets, kReads, us[0], us[1], us[2]);
         }
     }
     k::fused_gr_set_q8_wide(-1);
+    k::fused_gr_set_q8_lean(-1);
     std::printf("hc_q8_wide_parity: n_embd %d, hc %d, hc_lr %d: %d cases, %d failures\n", N, HC, LR, cases, bad);
     return bad ? 1 : 0;
 }
