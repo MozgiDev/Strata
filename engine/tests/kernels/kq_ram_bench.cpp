@@ -63,7 +63,7 @@ static void run_mats(const uint8_t* base, size_t mat_bytes, size_t m0, size_t m1
             if (g_kq512) {
                 float* op[4];
                 for (int t = 0; t < nt; ++t) op[t] = &out[(size_t) t * c.rows];
-                strata::kernels::cpu::kq512_rows((int) c.t, w, rb, c.n, act, nt, op, 0, c.rows);
+                strata::kernels::cpu::kq512_k56_rows((int) c.t, w, rb, c.n, act, nt, op, 0, c.rows);
             } else if (k4) {
                 for (int r = 0; r + 4 <= c.rows; r += 4)
                     for (int t = 0; t < nt; ++t) {
@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
             for (int nt : {1, 2, 3, 4}) for (size_t m = 0; m < 8; ++m) {
                 std::vector<float> o((size_t) 4 * c.rows); float* op[4];
                 for (int t = 0; t < 4; ++t) op[t] = &o[(size_t) t * c.rows];
-                strata::kernels::cpu::kq512_rows((int) c.t, buf + m * mb, rb, c.n, act, nt, op, 0, c.rows);
+                strata::kernels::cpu::kq512_k56_rows((int) c.t, buf + m * mb, rb, c.n, act, nt, op, 0, c.rows);
                 for (int t = 0; t < nt; ++t) for (int r = 0; r < c.rows; ++r) {
                     float ref; kc->fn(c.n, &ref, buf + m * mb + (size_t) r * rb, act[t]);
                     d += std::memcmp(&ref, &op[t][r], 4) != 0; cnt++;
@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
                     const uint8_t* g = buf + 2 * m * mb;
                     std::vector<float> o((size_t) 4 * c.rows); float* op[4];
                     for (int t = 0; t < 4; ++t) op[t] = &o[(size_t) t * c.rows];
-                    strata::kernels::cpu::kq512_gu_rows((int) c.t, g, rb, mb, c.n, act, nt, op, 0, c.rows);
+                    strata::kernels::cpu::kq512_k56_gu_rows((int) c.t, g, rb, mb, c.n, act, nt, op, 0, c.rows);
                     for (int t = 0; t < nt; ++t) for (int r = 0; r < c.rows; ++r) {
                         float gg = 0.f, uu = 0.f;
                         kc->fn(c.n, &gg, g + (size_t) r * rb, act[t]);

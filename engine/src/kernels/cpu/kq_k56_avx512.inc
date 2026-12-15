@@ -19,6 +19,7 @@
 // The self-check of native_expert.cpp (kq512_ok) compares these rows with the build's dot on first use; a mismatch turns them off.
 
 namespace {
+namespace k56 {   // (the upstream file has its own Q5KExp / Q6KExp / q5k_* / q6k_* since 0.2.2x: these are the opt-in's, kept as measured)
 
 // ---- Q5_K: the Q4_K layout of Q4KExp with the fifth bit from qh (bit 2j of byte l for value l of chunk 2j, bit 2j+1 for chunk 2j+1)
 struct alignas(64) Q5KExp {
@@ -242,4 +243,5 @@ void k56_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, in
 
 #undef K56_SWITCH
 
+}  // namespace k56
 }  // namespace
