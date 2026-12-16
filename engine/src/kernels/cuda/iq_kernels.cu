@@ -8971,8 +8971,15 @@ bool expert_stage_on() {
     static const bool env = env_on("STRATA_EXPERT_STAGE");
     return g_exp_stage >= 0 ? g_exp_stage != 0 : env;
 }
+// STRATA_EXPERT_STAGE_IQ4NL=1 (with STRATA_EXPERT_STAGE=1): the staged kernels for IQ4_NL gate/up + down too (the MTP drafter's
+// rt-*-iq4nl experts); the parity test turns it on with native_expert_set_stage(2)
+int g_exp_stage_iq4 = -1;
+bool expert_stage_iq4nl_on() {
+    static const bool env = env_on("STRATA_EXPERT_STAGE_IQ4NL");
+    return g_exp_stage_iq4 >= 0 ? g_exp_stage_iq4 != 0 : env;
+}
 }  // namespace
-void native_expert_set_stage(int v) { g_exp_stage = v; }
+void native_expert_set_stage(int v) { g_exp_stage = v; g_exp_stage_iq4 = v < 0 ? -1 : (v >= 2 ? 1 : 0); }
 #else
 void native_expert_set_stage(int) {}
 #endif
@@ -9112,24 +9119,29 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // (n_embd 2048, n_ff 512: Qwen4-35B-A3B's UD-Q4_K_XL), the same outputs with the weights staged in shared memory
     if (expert_stage_on() && !g_grouped_v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && g_exp_phase == 0 &&
         !w64_tc_gu_done && !w64_tc_hot_gu && !w64_tc_hot_dn && (grid_groups <= 0 || grid_groups >= cap_groups) && cap_entries <= 256 &&
-        L.n_embd == 2048 && L.n_ff == 512 && (L.gu_type == 12 || L.gu_type == 13) &&
+        L.n_embd == 2048 && L.n_ff == 512 &&
+        (((L.gu_type == 12 || L.gu_type == 13) &&
 #ifdef STRATA_Q6K_EXPERTS
-        (L.d_type == 13 || L.d_type == 14) &&
+          (L.d_type == 13 || L.d_type == 14) &&
 #else
-        L.d_type == 13 &&
+          L.d_type == 13 &&
 #endif
-        L.gu_row == (size_t) (L.gu_type == 12 ? 1152 : 1408) && L.d_row == (size_t) (L.d_type == 13 ? 352 : 420) &&
+          L.gu_row == (size_t) (L.gu_type == 12 ? 1152 : 1408) && L.d_row == (size_t) (L.d_type == 13 ? 352 : 420)) ||
+         // STRATA_EXPERT_STAGE_IQ4NL=1: also the MTP drafter's IQ4_NL experts (gate/up and down; rows of 1152 / 288 bytes)
+         (expert_stage_iq4nl_on() && L.gu_type == 20 && L.d_type == 20 && L.gu_row == 1152 && L.d_row == 288)) &&
         exp_mode() == 8 && !gu_nt512() && !strata::core::rdna23_active() && !strata::core::r9700_q4_active() &&
         !strata::core::halo_q4_fast() && !down_ws_on(L) && sm75_down_em(8, cap_groups) == 8) {
         const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t shg = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         if (L.gu_type == 12) launch_pdl(native_gu_stage_kernel<12, 1152>, ggu, dim3(256), shg, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        else if (L.gu_type == 20) launch_pdl(native_gu_stage_kernel<20, 1152>, ggu, dim3(256), shg, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
         else launch_pdl(native_gu_stage_kernel<13, 1408>, ggu, dim3(256), shg, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
         check("native_expert_grouped/gu stage");
         strata::dispatch::kernel(strata::dispatch::kExpert, 1, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
         const dim3 gdn((unsigned) (L.n_embd / LDS_RB), (unsigned) cap_groups);
         const size_t shd = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
         if (L.d_type == 13) launch_pdl(native_down_stage_kernel<13, 352>, gdn, dim3(256), shd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 20) launch_pdl(native_down_stage_kernel<20, 288>, gdn, dim3(256), shd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 #ifdef STRATA_Q6K_EXPERTS
         else launch_pdl(native_down_stage_kernel<14, 420>, gdn, dim3(256), shd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 #endif

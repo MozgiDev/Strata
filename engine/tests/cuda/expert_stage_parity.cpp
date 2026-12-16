@@ -47,12 +47,13 @@ uint16_t half_bits(float f) { const __half h = __float2half(f); uint16_t u; std:
 // random K-quant blocks: any code bytes are valid, the fp16 scales small and finite
 void fill_rows(uint8_t* p, int type, size_t rows, size_t row_bytes, std::mt19937& rng) {
     for (size_t i = 0; i < rows * row_bytes; ++i) p[i] = (uint8_t) (rng() & 0xffu);
-    const size_t bb = type == 12 ? 144 : type == 13 ? 176 : 210;
+    const size_t bb = type == 12 ? 144 : type == 13 ? 176 : type == 20 ? 18 : 210;
     std::uniform_real_distribution<float> u(0.0005f, 0.004f);
     for (size_t r = 0; r < rows; ++r)
         for (size_t b = 0; b < row_bytes / bb; ++b) {
             uint8_t* blk = p + r * row_bytes + b * bb;
             if (type == 14) { const uint16_t d = half_bits(u(rng)); std::memcpy(blk + 208, &d, 2); }
+            else if (type == 20) { const uint16_t d = half_bits(u(rng)); std::memcpy(blk, &d, 2); }   // IQ4_NL: d, 16 code bytes
             else { const uint16_t d = half_bits(u(rng)), m = half_bits(u(rng)); std::memcpy(blk, &d, 2); std::memcpy(blk + 2, &m, 2); }
         }
 }
@@ -154,11 +155,12 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("expert_stage_parity: no GPU, skipped\n"); return 77; }
-    bool bench = false;
+    bool bench = false, iq4_only = false;
     const char *gguf = nullptr, *list = nullptr;
     std::vector<int> ids = {0, 16, 24};
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        else if (std::strcmp(argv[i], "--iq4") == 0) iq4_only = true;   // only the IQ4_NL pair (the MTP drafter's experts)
         else if (std::strcmp(argv[i], "--native") == 0 && i + 2 < argc) {
             gguf = argv[++i]; list = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -177,8 +179,8 @@ int main(int argc, char** argv) {
             lys.push_back(ly);
         }
     } else {
-        const int pairs[4][2] = {{12, 13}, {12, 14}, {13, 13}, {13, 14}};
-        for (auto& pr : pairs) { lys.push_back(synth_layer(pr[0], pr[1], rng)); std::printf("synthetic: gate/up %d, down %d\n", pr[0], pr[1]); }
+        const int pairs[5][2] = {{12, 13}, {12, 14}, {13, 13}, {13, 14}, {20, 20}};   // 20: IQ4_NL (STRATA_EXPERT_STAGE_IQ4NL)
+        for (auto& pr : pairs) { if (iq4_only && pr[0] != 20) continue; lys.push_back(synth_layer(pr[0], pr[1], rng)); std::printf("synthetic: gate/up %d, down %d\n", pr[0], pr[1]); }
     }
     // activations: TM q8_1 rows as the quantizer leaves them
     std::vector<uint8_t> hx((size_t) TM * (H / 32) * 36);
@@ -213,7 +215,7 @@ int main(int argc, char** argv) {
                 const Plan hp = mkplan(ly, T, share, hit, rng);
                 DPlan p = upload(hp, T * KX);
                 for (int arm = 0; arm < 2; ++arm) {
-                    k::native_expert_set_stage(arm);
+                    k::native_expert_set_stage(arm ? (ly.gu == 20 ? 2 : 1) : 0);
                     ck(cudaMemsetAsync(d_out, 0xff, (size_t) CAP * H * 4, s), "ms");
                     ck(cudaMemsetAsync(d_scr, 0xff, scratch_bytes, s), "ms");
                     call(ly, p);
@@ -252,7 +254,7 @@ int main(int argc, char** argv) {
         double us[2] = {0, 0};
         for (int rep2 = 0; rep2 < 2; ++rep2)   // A B A B: the first round warms the card up
             for (int arm = 0; arm < 2; ++arm) {
-                k::native_expert_set_stage(arm);
+                k::native_expert_set_stage(arm ? 2 : 0);
                 ck(cudaStreamSynchronize(s), "s");
                 cudaGraph_t g; cudaGraphExec_t gx;
                 ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal), "cap");
