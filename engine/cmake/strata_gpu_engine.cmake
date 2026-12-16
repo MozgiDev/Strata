@@ -1114,6 +1114,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(hc_q8_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME hc_q8_wide_parity COMMAND hc_q8_wide_parity)
   set_tests_properties(hc_q8_wide_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # STRATA_EXPERT_STAGE: the routed-expert calls with their weights staged in shared memory against the default mode-8 kernels,
+  # bitwise (GPU, synthetic Q4_K / Q5_K / Q6_K blobs; --native <gguf> <native_experts.txt> for a pack's own, --bench to time them)
+  add_executable(expert_stage_parity tests/cuda/expert_stage_parity.cpp)
+  target_include_directories(expert_stage_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(expert_stage_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME expert_stage_parity COMMAND expert_stage_parity)
+  set_tests_properties(expert_stage_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   # STRATA_Q6_SM60: the Q6_K head rewritten in place and its Pascal GEMV, bitwise vs the GGUF-layout kernels (T = 1..8, the
   # MTP draft subset, a graph replay, the way back); without --small also the 248320 x 2048 head, timed old vs new

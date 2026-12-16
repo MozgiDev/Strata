@@ -8963,6 +8963,20 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
 }
 #endif
 
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+namespace {
+#include "expert_stage.cuh"   // STRATA_EXPERT_STAGE=1: the weights staged in shared memory (see the header)
+int g_exp_stage = -1;          // native_expert_set_stage (the parity test); -1 = STRATA_EXPERT_STAGE
+bool expert_stage_on() {
+    static const bool env = env_on("STRATA_EXPERT_STAGE");
+    return g_exp_stage >= 0 ? g_exp_stage != 0 : env;
+}
+}  // namespace
+void native_expert_set_stage(int v) { g_exp_stage = v; }
+#else
+void native_expert_set_stage(int) {}
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -9093,6 +9107,36 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (v2k)");
         return;
     }
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    // STRATA_EXPERT_STAGE=1 (expert_stage.cuh): where mode 8 runs native_gu_fused_kernel<12|13, 256> and native_down_lds_kernel<13|14, 256>
+    // (n_embd 2048, n_ff 512: Qwen4-35B-A3B's UD-Q4_K_XL), the same outputs with the weights staged in shared memory
+    if (expert_stage_on() && !g_grouped_v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && g_exp_phase == 0 &&
+        !w64_tc_gu_done && !w64_tc_hot_gu && !w64_tc_hot_dn && (grid_groups <= 0 || grid_groups >= cap_groups) && cap_entries <= 256 &&
+        L.n_embd == 2048 && L.n_ff == 512 && (L.gu_type == 12 || L.gu_type == 13) &&
+#ifdef STRATA_Q6K_EXPERTS
+        (L.d_type == 13 || L.d_type == 14) &&
+#else
+        L.d_type == 13 &&
+#endif
+        L.gu_row == (size_t) (L.gu_type == 12 ? 1152 : 1408) && L.d_row == (size_t) (L.d_type == 13 ? 352 : 420) &&
+        exp_mode() == 8 && !gu_nt512() && !strata::core::rdna23_active() && !strata::core::r9700_q4_active() &&
+        !strata::core::halo_q4_fast() && !down_ws_on(L) && sm75_down_em(8, cap_groups) == 8) {
+        const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+        const size_t shg = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        if (L.gu_type == 12) launch_pdl(native_gu_stage_kernel<12, 1152>, ggu, dim3(256), shg, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        else launch_pdl(native_gu_stage_kernel<13, 1408>, ggu, dim3(256), shg, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        check("native_expert_grouped/gu stage");
+        strata::dispatch::kernel(strata::dispatch::kExpert, 1, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        const dim3 gdn((unsigned) (L.n_embd / LDS_RB), (unsigned) cap_groups);
+        const size_t shd = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        if (L.d_type == 13) launch_pdl(native_down_stage_kernel<13, 352>, gdn, dim3(256), shd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#ifdef STRATA_Q6K_EXPERTS
+        else launch_pdl(native_down_stage_kernel<14, 420>, gdn, dim3(256), shd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#endif
+        check("native_expert_grouped/down stage");
+        return;
+    }
+#endif
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     // gu_sub16_rows: launch_gu takes the 16-row (16-lane) kernel only for a split format whose rows have exactly 80 calls
