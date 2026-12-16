@@ -139,6 +139,10 @@ sums round differently.
 | `STRATA_SM61_TABLE=0` | sm_61 | on | Back to the CUDA expert layout and `native_mmvq`. |
 | `STRATA_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
 | `STRATA_HC_Q8_WIDE=1` | sm_61, Qwen4 (`q4_lite`) builds | off | Q8_0 hyper-connection down projection with its weights staged by 16-byte loads (bitwise the same output). |
+| `STRATA_HC_Q8_LEAN=1` | sm_61, Qwen4 (`q4_lite`) builds | off | Leaner Q8_0 hyper-connection read kernels: per-block data put in shared memory once, one shuffle pass for all tokens, two rows a warp (bitwise the same output). |
+| `STRATA_EXPERT_STAGE=1` | Pascal, expert mode 8 | off | The VRAM experts' gate/up and down kernels (K-quants) stage their weights in shared memory with 16-byte loads (bitwise the same output). |
+| `STRATA_EXPERT_STAGE_IQ4NL=1` | Pascal, with `STRATA_EXPERT_STAGE=1` | off | The same staging for IQ4_NL experts, the MTP drafter's (bitwise the same output). |
+| `STRATA_Q6_SM60=1` | Pascal | off | The Q6_K output head rewritten in place for a Pascal GEMV, checked byte for byte against the GGUF kernels at load (`STRATA_Q6_SM60_CHECK=0` skips the check; `STRATA_Q6_SM60_BPS=1..8` blocks per SM, default 2). |
 | `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_75 | BF16 projections on the FP16 tensor cores. |
 | `STRATA_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
 | `STRATA_ATTN_PRE75=0` | sm_70, gfx103x | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
@@ -263,7 +267,13 @@ A Qwen4 (`q4_lite`) build has one more opt-in for these cards, `STRATA_HC_Q8_WID
 switch a warp first copies its rows into shared memory with 16-byte loads (10 loads a thread) and then does the same arithmetic in
 the same order: `hc_q8_wide_parity` compares every output with the default read bit for bit. It covers windows of up to 5 tokens
 (wider ones keep the default kernel) and only the default down kernel, the one a card below sm_80 runs. Measured on a GTX 1080 Ti
-only (GP102, sm_61); a P40 is the same die but was not run. Numbers: [below](#gtx-1080-ti-sm_61-strata_hc_q8_wide).
+only (GP102, sm_61); a P40 is the same die but was not run. Numbers: [below](#gtx-1080-ti-sm_61-qwen4-35b-a3b).
+
+Three more opt-ins for these cards come from the same GTX 1080 Ti work, each bitwise the default kernels by its parity test
+(`hc_q8_wide_parity`, `expert_stage_parity`): `STRATA_HC_Q8_LEAN=1` (the Q8_0 hyper-connection reads were limited by shared-memory
+reads and per-thread work, not by DRAM), `STRATA_EXPERT_STAGE=1` (the VRAM experts' kernels had too few bytes in flight; their
+weights now go through shared memory with 16-byte loads) and `STRATA_EXPERT_STAGE_IQ4NL=1` (the same for an IQ4_NL MTP drafter).
+`STRATA_Q6_SM60=1` rewrites a Q6_K head for a Pascal GEMV and checks it against the GGUF kernels when it loads.
 
 `STRATA_GR_FAST=1` is slower on the P40 below 5 tokens, and `STRATA_PREFILL_CPU_SHARE=auto` and `STRATA_ADAPT_OVERLAP=1` gave
 nothing there.
@@ -373,6 +383,33 @@ Through the server, medians of 3 requests, two runs per build alternated, card a
 -> 256 / 255 tok/s, decode 35.0 / 34.2 -> 38.2 / 37.2 tok/s. With `STRATA_DENSE_F32=1`: a 7,047-token prompt 430 / 364 -> 474 / 473
 tok/s. Of a 7K-token prompt, 36% is the dense projections' GEMMs, 28% the experts, 13% the hyper-connection read and 12%
 attention.
+
+### GTX 1080 Ti (sm_61): Qwen4-35B-A3B
+
+Measured on: one GTX 1080 Ti 11 GB (WDDM, driver 582.78), Ryzen 5 9600X (AVX-512), 64 GB DDR5, Windows 11, CUDA 12.9.1,
+`-DCMAKE_CUDA_ARCHITECTURES=61 -DSTRATA_EXPERIMENTAL_SM60=ON`, 2026-12-16. Qwen4-35B-A3B UD-Q4_K_XL GGUF, MTP drafter with IQ4_NL
+experts (`--spec 4 --spec-min-p 0.65`), int8 KV, `--max-context 1048576`; experts that miss the VRAM cache run on the CPU. Speed =
+mean decode tok/s over a fixed set of writing prompts through the server, arms in ABBA order on a quiet machine; noise is about
+±1-2%, so the per-window GPU and draft times are the firmer numbers.
+
+| Step (each adds to the previous row) | Decode tok/s | Per verify window |
+| --- | --- | --- |
+| Base: `STRATA_HC_Q8_WIDE`, `STRATA_Q6_SM60`, `STRATA_CPU_AVX512`, `STRATA_CCF`, `STRATA_L3_PF=2`, `STRATA_L3_PF_STOP_KIB=4` and the earlier set | 108.0 | |
+| + `STRATA_NATIVE_DENSE_ARENA=1` | 110.3 | |
+| + `STRATA_EXPERT_STAGE=1`, `STRATA_HC_Q8_LEAN=1` | 109.0 -> 112.9 (same series) | GPU 13.3 -> 12.9 ms |
+| + `STRATA_EXPERT_STAGE_IQ4NL=1`, `STRATA_ATTN_MERGE_V2=1` | 112.8 -> 114.3 (two series) | draft 2.0 -> 1.9 ms, tokens per window unchanged |
+
+Kernel times alone: the expert-mode-8 hit kernels with `STRATA_EXPERT_STAGE` -10 to -17% at 1-5 tokens (840 parity calls, 0
+bytes differ); the drafter's IQ4_NL experts 52.5 -> 39.2 us at 1 token and 150.8 -> 95.9 us at 5 (120 IQ4_NL + 480 K-quant parity
+calls, 0 bytes differ). `STRATA_ATTN_MERGE_V2` bounds the attention merge by the cells in use instead of the drafter's 1M cap
+(`qsa_merge_daily_parity`, 1168 cases, PASS). Checks with the full set: 4 of 4 image questions, a needle at 81K and 151K prompt
+tokens, 40 of 40 tool calls.
+
+Tried on the same machine and not kept: the Q8_0 dense projections already run at 340-380 GB/s alone (2048->8192, 2048->4096,
+4096->2048), and a two-rows-a-group variant and a k/v pair kernel, though bitwise and faster alone, did not move the decode;
+`STRATA_MTP_DUAL_STREAM` changed the drafts (2.38 -> 2.31 tokens per window); `STRATA_MTP_COND_GRAPH` gave nothing, since the draft
+has no host gap to remove (0.012 ms a round). The CPU experts read RAM at about 56 GB/s, 93% of what this CPU's link reads; the
+L3 prefetch is limited by its picks (54% of the misses), not by time.
 
 **Quadro RTX 8000 (sm_75).** Measured on: one 48 GiB Quadro RTX 8000, 260 W limit, Xeon W-2295, CUDA 12.4, GCC 13, 2026-10-07,
 source build based on v0.1.40.3 with other local changes; IQ3_S with MTP (`--spec 4`), `--max-context 262144`, INT8 KV with

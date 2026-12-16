@@ -654,7 +654,7 @@
     "docs/DETAILS.md:1510",
     "docs/DETAILS.md:1514",
     "docs/DETAILS.md:1768",
-    "docs/OLDER_GPUS.md:150",
+    "docs/OLDER_GPUS.md:155",
     "docs/bench-results/2026-10-05-community-e5-2673v3-rtx-4060ti/README.md:56",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:40"
    ],
@@ -757,7 +757,7 @@
     "docs/DETAILS.md:1510",
     "docs/DETAILS.md:1514",
     "docs/DETAILS.md:1515",
-    "docs/OLDER_GPUS.md:150",
+    "docs/OLDER_GPUS.md:155",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:113",
     "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:104",
     "docs/bench-results/2026-10-04-community-rx-7900-gre/README.md:55",
@@ -833,7 +833,7 @@
     "docs/DETAILS.md:1514",
     "docs/DETAILS.md:1769",
     "docs/NVIDIA_V100.md:57",
-    "docs/OLDER_GPUS.md:260",
+    "docs/OLDER_GPUS.md:278",
     "docs/SECOND_GPU.md:118",
     "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82"
    ],
@@ -2008,7 +2008,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:400",
+    "docs/OLDER_GPUS.md:404"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -2084,7 +2087,7 @@
    "doc_mentions": [
     "docs/NVIDIA_V100.md:42",
     "docs/OLDER_GPUS.md:37",
-    "docs/OLDER_GPUS.md:143",
+    "docs/OLDER_GPUS.md:148",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:9",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:49",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:62",
@@ -2404,7 +2407,7 @@
     "docs/DETAILS.md:1759",
     "docs/NVIDIA_V100.md:50",
     "docs/NVIDIA_V100.md:57",
-    "docs/OLDER_GPUS.md:150",
+    "docs/OLDER_GPUS.md:155",
     "docs/QWEN4_35B.md:475",
     "docs/QWEN4_35B.md:477"
    ],
@@ -3883,11 +3886,11 @@
     "docs/NVIDIA_V100.md:41",
     "docs/OLDER_GPUS.md:28",
     "docs/OLDER_GPUS.md:128",
-    "docs/OLDER_GPUS.md:141",
-    "docs/OLDER_GPUS.md:278",
-    "docs/OLDER_GPUS.md:290",
+    "docs/OLDER_GPUS.md:146",
     "docs/OLDER_GPUS.md:296",
-    "docs/OLDER_GPUS.md:331"
+    "docs/OLDER_GPUS.md:308",
+    "docs/OLDER_GPUS.md:314",
+    "docs/OLDER_GPUS.md:349"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -4415,6 +4418,41 @@
    "status": "default",
    "owner": "program",
    "note": "default 0.25 on low-VRAM cards (engine/include/strata/core/low_vram_rules.hpp:105, engine/src/program/generate.cpp:14825); 0 disables cache pinning",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CCF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 4320,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:397"
+   ],
+   "first_commit": "aa7094f2c2",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "aa7094f2c2",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in: the verify window's copy + hit-add + combine in one kernel, bitwise the three kernels (aa7094f2c).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -5528,6 +5566,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPU_AVX512",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 303,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:397"
+   ],
+   "first_commit": "21d475ee6f",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "21d475ee6f",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Opt-in: CPU expert rows on AVX-512 VNNI, Q5_K / Q6_K rows decoded once per token group, Q4_K from 2 tokens (21d475ee6). ~+1 % decode on a Ryzen 9600X.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CPU_IQ_ALL_EXACT1",
    "backends": [
     "cpu"
@@ -6319,7 +6392,7 @@
     "docs/AMD_HIP.md:297",
     "docs/DETAILS.md:372",
     "docs/MULTI_GPU.md:258",
-    "docs/OLDER_GPUS.md:271",
+    "docs/OLDER_GPUS.md:289",
     "docs/QUANTS.md:106",
     "docs/bench-results/2026-10-04-rdna2-helper-pcie-share/README.md:8",
     "docs/bench-results/2026-10-04-rdna2-pre75-attention/README.md:96",
@@ -6545,10 +6618,10 @@
     "docs/COMMUNITY_BENCHMARKS.md:112",
     "docs/OLDER_GPUS.md:26",
     "docs/OLDER_GPUS.md:140",
-    "docs/OLDER_GPUS.md:254",
-    "docs/OLDER_GPUS.md:328",
-    "docs/OLDER_GPUS.md:362",
-    "docs/OLDER_GPUS.md:365",
+    "docs/OLDER_GPUS.md:259",
+    "docs/OLDER_GPUS.md:346",
+    "docs/OLDER_GPUS.md:380",
+    "docs/OLDER_GPUS.md:383",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:9",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:15",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:129",
@@ -7240,7 +7313,7 @@
     "docs/DETAILS.md:1759",
     "docs/DETAILS.md:1866",
     "docs/OLDER_GPUS.md:138",
-    "docs/OLDER_GPUS.md:251",
+    "docs/OLDER_GPUS.md:256",
     "docs/release-notes-0.2.7.md:23",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:8",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:147"
@@ -9502,7 +9575,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:170",
+    "docs/OLDER_GPUS.md:175",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -10990,9 +11063,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:200",
-    "docs/OLDER_GPUS.md:204",
-    "docs/OLDER_GPUS.md:232",
+    "docs/OLDER_GPUS.md:205",
+    "docs/OLDER_GPUS.md:209",
+    "docs/OLDER_GPUS.md:237",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -11028,7 +11101,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:224"
+    "docs/OLDER_GPUS.md:229"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11063,7 +11136,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:230"
+    "docs/OLDER_GPUS.md:235"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11098,7 +11171,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:223"
+    "docs/OLDER_GPUS.md:228"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11143,6 +11216,82 @@
    "status": "research",
    "owner": "sycl/kernels",
    "note": "[reviewed] Test-compared multi kernel path, off by default. [notes-142-intel.md:26]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXPERT_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8971,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:143",
+    "docs/OLDER_GPUS.md:144",
+    "docs/OLDER_GPUS.md:274",
+    "docs/OLDER_GPUS.md:399",
+    "docs/OLDER_GPUS.md:402"
+   ],
+   "first_commit": "aab9063134",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "7cbf3a8415",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in, Pascal expert mode 8: VRAM expert gate/up and down kernels (K-quants) stage weights in shared memory with 16-byte loads; bitwise (expert_stage_parity). -10..-17 % per call on a GTX 1080 Ti (aab906313).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXPERT_STAGE_IQ4NL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8978,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:144",
+    "docs/OLDER_GPUS.md:275",
+    "docs/OLDER_GPUS.md:400"
+   ],
+   "first_commit": "7cbf3a8415",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "7cbf3a8415",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in, needs STRATA_EXPERT_STAGE=1: the same staging for IQ4_NL experts (MTP drafter); bitwise (expert_stage_parity --iq4). 52.5 -> 39.2 us at T=1 on a GTX 1080 Ti (7cbf3a841).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -11208,7 +11357,7 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:227",
+    "docs/OLDER_GPUS.md:232",
     "docs/QWEN4_35B.md:475",
     "docs/RADEON_780M.md:87",
     "docs/STRIX_HALO.md:116"
@@ -11368,8 +11517,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:681",
-    "docs/OLDER_GPUS.md:228",
-    "docs/OLDER_GPUS.md:252",
+    "docs/OLDER_GPUS.md:233",
+    "docs/OLDER_GPUS.md:257",
     "docs/QWEN4_35B.md:472",
     "docs/QWEN4_35B.md:474",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:9",
@@ -12197,7 +12346,7 @@
     "docs/BATCHING.md:310",
     "docs/DETAILS.md:1287",
     "docs/DETAILS.md:1766",
-    "docs/OLDER_GPUS.md:227"
+    "docs/OLDER_GPUS.md:232"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12348,7 +12497,7 @@
     "docs/DETAILS.md:1510",
     "docs/NVIDIA_V100.md:72",
     "docs/NVIDIA_V100.md:138",
-    "docs/OLDER_GPUS.md:151"
+    "docs/OLDER_GPUS.md:156"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12505,7 +12654,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1364",
     "docs/DETAILS.md:1510",
-    "docs/OLDER_GPUS.md:150"
+    "docs/OLDER_GPUS.md:155"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -15268,7 +15417,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:685",
-    "docs/OLDER_GPUS.md:260",
+    "docs/OLDER_GPUS.md:278",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:11"
    ],
    "first_commit": "4058aa782b",
@@ -15957,7 +16106,7 @@
     "docs/DETAILS.md:1510",
     "docs/DETAILS.md:1511",
     "docs/DGX_SPARK_LINUX.md:124",
-    "docs/OLDER_GPUS.md:151",
+    "docs/OLDER_GPUS.md:156",
     "docs/QWEN4_35B.md:475",
     "docs/QWEN4_35B.md:476"
    ],
@@ -18070,6 +18219,7 @@
     "docs/LOOPED_ADAPTER.md:66",
     "docs/MAC.md:145",
     "docs/MAC.md:296",
+    "docs/OLDER_GPUS.md:266",
     "docs/QUANTS.md:166",
     "docs/release-notes-0.2.3.md:5",
     "docs/STRIX_HALO.md:120",
@@ -18271,6 +18421,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_LEAN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 2818,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:142",
+    "docs/OLDER_GPUS.md:273",
+    "docs/OLDER_GPUS.md:399"
+   ],
+   "first_commit": "ff95a9ac13",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "ff95a9ac13",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in, sm_61 q4_lite: leaner Q8_0 hyper-connection read kernels (per-block data in smem once, one shuffle pass for all tokens, two rows a warp); bitwise (hc_q8_wide_parity) (ff95a9ac1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_Q8_Q4",
    "backends": [
     "cuda-hip"
@@ -18394,7 +18581,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/OLDER_GPUS.md:141",
-    "docs/OLDER_GPUS.md:261"
+    "docs/OLDER_GPUS.md:265",
+    "docs/OLDER_GPUS.md:397"
    ],
    "first_commit": "90a675847e",
    "first_date": "2026-12-05",
@@ -37162,7 +37350,7 @@
     "docs/DETAILS.md:675",
     "docs/DETAILS.md:1302",
     "docs/DETAILS.md:1672",
-    "docs/OLDER_GPUS.md:268",
+    "docs/OLDER_GPUS.md:286",
     "docs/RESEARCH_RUNS.md:21",
     "docs/SPLIT_SERVE.md:125",
     "docs/bench-results/2026-10-01-community-rtx-5090-5950x/README.md:54",
@@ -37353,7 +37541,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/OLDER_GPUS.md:137",
-    "docs/OLDER_GPUS.md:167"
+    "docs/OLDER_GPUS.md:172"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42190,6 +42378,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1288",
     "docs/DETAILS.md:1679",
+    "docs/OLDER_GPUS.md:397",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:137",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:143",
@@ -42231,6 +42420,41 @@
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "with STRATA_L3_PF: the rank depth of the votes (a token's top K experts vote K - rank); default the routed k, 10 with STRATA_L3_PF=2",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_L3_PF_STOP_KIB",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/pool.cpp",
+     "line": 74,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:397"
+   ],
+   "first_commit": "2485f8b84c",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "2485f8b84c",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Opt-in, N in 1..16 (power of two): under STRATA_L3_PF=2 the prefetch checks the abort flag every N KiB inside its 32 KiB chunks. Reads only (2485f8b84).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42395,6 +42619,39 @@
    "status": "research",
    "owner": "sycl/prefill",
    "note": "Debug (Intel Arc verify path): after each CPU-expert service writes a line of FNV hashes of the activation rows, routed ids, weights and CPU-expert output rows; compare two runs to find the first layer that differs (CLEAN-6.0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LAYER_MISS_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5633,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "cdb55db104",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "cdb55db104",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "core",
+   "note": "Diagnostic: CPU-served experts per layer and the L3 prefetch's recall, printed at exit (cdb55db10).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47032,7 +47289,7 @@
    "doc_mentions": [
     "docs/MMVQ_IL_TABLE.md:1",
     "docs/MMVQ_IL_TABLE.md:5",
-    "docs/OLDER_GPUS.md:253",
+    "docs/OLDER_GPUS.md:258",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:10",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:78",
@@ -48222,7 +48479,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:410"
+   ],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": null,
@@ -48288,7 +48547,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:410"
+   ],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
    "since": null,
@@ -49124,7 +49385,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:398"
+   ],
    "first_commit": "1d087756e9",
    "first_date": "2026-12-09",
    "since": null,
@@ -49158,7 +49421,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:232"
+    "docs/OLDER_GPUS.md:237"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -51840,7 +52103,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:176",
+    "docs/OLDER_GPUS.md:181",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -53440,7 +53703,7 @@
     "docs/DETAILS.md:1670",
     "docs/DGX_SPARK_LINUX.md:112",
     "docs/MULTI_GPU.md:361",
-    "docs/OLDER_GPUS.md:227",
+    "docs/OLDER_GPUS.md:232",
     "docs/QWEN4_35B.md:475",
     "docs/QWEN4_35B.md:477",
     "docs/RADEON_780M.md:93",
@@ -59201,9 +59464,9 @@
     "docs/DETAILS.md:1299",
     "docs/DETAILS.md:1751",
     "docs/DETERMINISTIC.md:16",
-    "docs/OLDER_GPUS.md:260",
-    "docs/OLDER_GPUS.md:268",
-    "docs/OLDER_GPUS.md:381",
+    "docs/OLDER_GPUS.md:278",
+    "docs/OLDER_GPUS.md:286",
+    "docs/OLDER_GPUS.md:426",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:108",
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:75",
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:84",
@@ -60317,7 +60580,7 @@
     "docs/INTEL_INT8_EXPERTS.md:18",
     "docs/INTEL_INT8_EXPERTS.md:28",
     "docs/INTEL_INT8_EXPERTS.md:37",
-    "docs/OLDER_GPUS.md:227",
+    "docs/OLDER_GPUS.md:232",
     "docs/ORCA_Q4_K_S.md:11",
     "docs/release-notes-0.2.0.md:59",
     "docs/bench-results/2026-10-02-community-2x-rtx-pro-4500-engine-0.1.36/README.md:91",
@@ -60904,7 +61167,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/GDN_CONTRACT.md:16",
-    "docs/OLDER_GPUS.md:271",
+    "docs/OLDER_GPUS.md:289",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:36",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:63",
     "docs/bench-results/2026-10-04-rdna2-fp16-prompt/README.md:61",
@@ -62179,7 +62442,7 @@
    "doc_mentions": [
     "docs/NVIDIA_V100.md:43",
     "docs/NVIDIA_V100.md:116",
-    "docs/OLDER_GPUS.md:142",
+    "docs/OLDER_GPUS.md:147",
     "docs/bench-results/2026-10-03-v100-prompt-attn/README.md:5",
     "docs/bench-results/2026-10-03-v100-prompt-attn/README.md:102"
    ],
@@ -67845,6 +68108,113 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q6_SM60",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4069,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:145",
+    "docs/OLDER_GPUS.md:276",
+    "docs/OLDER_GPUS.md:397"
+   ],
+   "first_commit": "5395855f08",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "ef7d22d8a2",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in, Pascal: the Q6_K output head rewritten in place for a Pascal GEMV, checked byte for byte against the GGUF kernels at load (5395855f0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q6_SM60_BPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/q6_sm60.cuh",
+     "line": 201,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:145"
+   ],
+   "first_commit": "5395855f08",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "5395855f08",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Tuning for STRATA_Q6_SM60: blocks per SM, 1..8, default 2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q6_SM60_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4455,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:145"
+   ],
+   "first_commit": "5395855f08",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "5395855f08",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "STRATA_Q6_SM60_CHECK=0 skips the load-time byte-for-byte self-check of STRATA_Q6_SM60 (on by default).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q80_ROWS1",
    "backends": [
     "cuda-hip"
@@ -68097,8 +68467,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:160",
-    "docs/OLDER_GPUS.md:348",
+    "docs/OLDER_GPUS.md:165",
+    "docs/OLDER_GPUS.md:366",
     "docs/RADEON_780M.md:86",
     "docs/STRIX_HALO.md:115"
    ],
@@ -68156,9 +68526,9 @@
    "doc_mentions": [
     "docs/OLDER_GPUS.md:25",
     "docs/OLDER_GPUS.md:136",
-    "docs/OLDER_GPUS.md:160",
-    "docs/OLDER_GPUS.md:326",
-    "docs/OLDER_GPUS.md:349"
+    "docs/OLDER_GPUS.md:165",
+    "docs/OLDER_GPUS.md:344",
+    "docs/OLDER_GPUS.md:367"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -77497,7 +77867,7 @@
     "docs/NVFP4.md:258",
     "docs/NVFP4.md:265",
     "docs/NVIDIA_V100.md:87",
-    "docs/OLDER_GPUS.md:268",
+    "docs/OLDER_GPUS.md:286",
     "docs/QUANTS.md:156",
     "docs/QUANTS.md:163",
     "docs/UNSLOTH_Q4.md:46",
@@ -77845,7 +78215,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:189"
+    "docs/OLDER_GPUS.md:194"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -78255,7 +78625,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1509",
     "docs/NVIDIA_V100.md:57",
-    "docs/OLDER_GPUS.md:184",
+    "docs/OLDER_GPUS.md:189",
     "docs/release-notes-0.2.7.md:53"
    ],
    "first_commit": "4058aa782b",
@@ -78291,7 +78661,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:185"
+    "docs/OLDER_GPUS.md:190"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -78395,8 +78765,8 @@
     "docs/AMD_HIP.md:804",
     "docs/AMD_HIP.md:889",
     "docs/DETAILS.md:1366",
-    "docs/OLDER_GPUS.md:281",
-    "docs/OLDER_GPUS.md:291",
+    "docs/OLDER_GPUS.md:299",
+    "docs/OLDER_GPUS.md:309",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:3"
    ],
    "first_commit": "4058aa782b",
@@ -79319,7 +79689,7 @@
     "docs/DETAILS.md:1759",
     "docs/DGX_SPARK_LINUX.md:116",
     "docs/NVIDIA_V100.md:57",
-    "docs/OLDER_GPUS.md:150",
+    "docs/OLDER_GPUS.md:155",
     "docs/QWEN4_35B.md:473",
     "docs/QWEN4_35B.md:476",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:68",
@@ -80008,7 +80378,7 @@
     "docs/DETAILS.md:1510",
     "docs/DETAILS.md:1553",
     "docs/OLDER_GPUS.md:135",
-    "docs/OLDER_GPUS.md:151",
+    "docs/OLDER_GPUS.md:156",
     "docs/release-notes-0.2.0.md:55"
    ],
    "first_commit": "4058aa782b",
@@ -80050,7 +80420,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:219"
+    "docs/OLDER_GPUS.md:224"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -80092,8 +80462,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/OLDER_GPUS.md:139",
-    "docs/OLDER_GPUS.md:252",
-    "docs/OLDER_GPUS.md:253",
+    "docs/OLDER_GPUS.md:257",
+    "docs/OLDER_GPUS.md:258",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:10",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:11",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:147"
@@ -86168,7 +86538,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:189"
+    "docs/OLDER_GPUS.md:194"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -88647,7 +89017,7 @@
     "docs/A770_SPEED_SPEC.md:717",
     "docs/A770_SPEED_SPEC.md:736",
     "docs/DETAILS.md:372",
-    "docs/OLDER_GPUS.md:271",
+    "docs/OLDER_GPUS.md:289",
     "docs/QUANTS.md:106",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:59",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:44",
