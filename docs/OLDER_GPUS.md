@@ -398,6 +398,7 @@ mean decode tok/s over a fixed set of writing prompts through the server, arms i
 | + `STRATA_NATIVE_DENSE_ARENA=1` | 110.3 | |
 | + `STRATA_EXPERT_STAGE=1`, `STRATA_HC_Q8_LEAN=1` | 109.0 -> 112.9 (same series) | GPU 13.3 -> 12.9 ms |
 | + `STRATA_EXPERT_STAGE_IQ4NL=1`, `STRATA_ATTN_MERGE_V2=1` | 112.8 -> 114.3 (two series) | draft 2.0 -> 1.9 ms, tokens per window unchanged |
+| + `STRATA_L3_PF_PREGATE=<file>` | 113.2 -> 115.0 (two series) | CPU 3.77 -> 3.57 ms; 27.2 -> 25.1 us per missed expert |
 
 Kernel times alone: the expert-mode-8 hit kernels with `STRATA_EXPERT_STAGE` -10 to -17% at 1-5 tokens (840 parity calls, 0
 bytes differ); the drafter's IQ4_NL experts 52.5 -> 39.2 us at 1 token and 150.8 -> 95.9 us at 5 (120 IQ4_NL + 480 K-quant parity
@@ -410,6 +411,12 @@ Tried on the same machine and not kept: the Q8_0 dense projections already run a
 `STRATA_MTP_DUAL_STREAM` changed the drafts (2.38 -> 2.31 tokens per window); `STRATA_MTP_COND_GRAPH` gave nothing, since the draft
 has no host gap to remove (0.012 ms a round). The CPU experts read RAM at about 56 GB/s, 93% of what this CPU's link reads; the
 L3 prefetch is limited by its picks (54% of the misses), not by time.
+
+`STRATA_L3_PF_PREGATE=<file>` improves those picks. The prefetch already applies layer L+1's router to layer L's MoE input; the
+file adds to each router a correction fitted offline (ridge, lambda 1000) from layer L's input to layer L+1's router logits, on
+134K layer pairs from prompts outside the speed set. Misses predicted 53 -> 63%, read ahead 41 -> 49%. Only the prefetch reads
+the matrices: in a reproducible run (fixed cache, no adaptation, no prompt cache) the 8 answers and the 425 misses a window were
+identical with and without it. The fit scripts and the activation dump they need are not in this tree yet.
 
 **Quadro RTX 8000 (sm_75).** Measured on: one 48 GiB Quadro RTX 8000, 260 W limit, Xeon W-2295, CUDA 12.4, GCC 13, 2026-10-07,
 source build based on v0.1.40.3 with other local changes; IQ3_S with MTP (`--spec 4`), `--max-context 262144`, INT8 KV with
