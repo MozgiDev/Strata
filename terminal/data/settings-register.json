@@ -42424,6 +42424,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L3_PF_PREGATE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12382,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program/generate",
+   "note": "Opt-in, a file path: under STRATA_L3_PF the next-layer prefetch votes with fitted pre-gate matrices (PGT1 file, ridge fit offline of layer l's MoE input to layer l+1's router logits) instead of the plain router copies. Only the prefetch picks change: routing and arithmetic are untouched.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L3_PF_STOP_KIB",
    "backends": [
     "cpu"

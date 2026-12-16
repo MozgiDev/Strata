@@ -12375,6 +12375,30 @@ int main(int argc, char** argv) {
                 else if (pool.prefetch_dynamic()) drive.l3_top = 16;   // read best first until the next batch stops it
                 if (const char* v = std::getenv("STRATA_L3_PF_K")) drive.l3_k = std::max(0, std::min((int) g.n_expert, std::atoi(v)));
                 else if (pool.prefetch_dynamic()) drive.l3_k = 10;
+                // STRATA_L3_PF_PREGATE=<file> (opt-in): replace the RAM router copies the prefetch votes with (and nothing
+                // else reads) by fitted pre-gate matrices: W'_{l+1} maps layer l's MoE input to layer l+1's router logits
+                // (ridge fit offline on recorded inputs).  Only the prefetch picks change, never the routing or the arithmetic.
+                // File: "PGT1", int32 count, n_expert, n_embd, then per entry int32 layer + n_expert*n_embd bf16.
+                if (const char* pg = std::getenv("STRATA_L3_PF_PREGATE"); pg != nullptr && pg[0] != '\0') {
+                    int loaded = 0;
+                    if (std::FILE* f = std::fopen(pg, "rb")) {
+                        char magic[4] = {};
+                        int32_t h[3] = {};
+                        if (std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "PGT1", 4) == 0 && std::fread(h, sizeof h, 1, f) == 1 &&
+                            h[1] == (int32_t) g.n_expert && h[2] == (int32_t) g.n_embd) {
+                            std::vector<uint16_t> m((size_t) (g.n_expert * g.n_embd));
+                            for (int32_t i = 0; i < h[0]; ++i) {
+                                int32_t lay = -1;
+                                if (std::fread(&lay, sizeof lay, 1, f) != 1 || std::fread(m.data(), 2, m.size(), f) != m.size()) break;
+                                if (lay < 1 || lay >= (int32_t) g.n_layers) continue;
+                                drive.l3_routers[(size_t) lay] = m;
+                                ++loaded;
+                            }
+                        }
+                        std::fclose(f);
+                    }
+                    std::fprintf(stderr, "strata generate: L3 prefetch pre-gate: %d fitted matrices from %s\n", loaded, pg);
+                }
                 std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts (votes over the "
                                      "tokens' top %d), %lld MiB of routers in RAM\n",
                              pool.prefetch_dynamic() ? " (dynamic: whole blobs from a shared counter, the host drains too)" : "",
