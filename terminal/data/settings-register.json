@@ -42396,6 +42396,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_L3_PF_DUMP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 1872,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program/generate",
+   "note": "Opt-in diagnostic, a file path: under STRATA_L3_PF the pool appends each decode/verify window's MoE input, routed ids and resident flags (windows of at most 16 rows) to the file; tools/pregate_fit.py fits the STRATA_L3_PF_PREGATE matrices from it. Reads only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_L3_PF_K",
    "backends": [
     "cuda-hip"
@@ -42431,7 +42464,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12382,
+     "line": 12403,
      "backend": "cuda",
      "fn": "getenv"
     }

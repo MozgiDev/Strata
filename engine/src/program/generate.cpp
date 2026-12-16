@@ -1863,6 +1863,27 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
 void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                            int64_t layer, strata::kernels::cpu::NativeArithmetic arithmetic) {
     Drive* t = (Drive*) user;
+    // STRATA_L3_PF_DUMP=<file> (opt-in, a diagnostic): append each decode/verify window's MoE input to the file, the
+    // training data of tools/pregate_fit.py (the STRATA_L3_PF_PREGATE matrices).  Windows of more than 16 rows
+    // (prefill) are skipped.  Record: int32 layer, n_tok, k, n_embd; x (n_tok*n_embd f32); ids (n_tok*k i32);
+    // n_expert u8 flags, 1 = the expert is resident in VRAM.  Reads only: nothing the plan uses is touched.
+    {
+        static std::FILE* const pf_dump = [] {
+            const char* f = std::getenv("STRATA_L3_PF_DUMP");
+            return f != nullptr && f[0] != '\0' ? std::fopen(f, "ab") : nullptr;
+        }();
+        if (pf_dump != nullptr && n_tok <= 16 && t->d.host_res != nullptr && !t->l3_routers.empty()) {
+            const int32_t ne = (int32_t) (t->l3_routers[0].size() / (size_t) t->d.n_expert);
+            const int32_t hdr[4] = {(int32_t) layer, (int32_t) n_tok, (int32_t) k, ne};
+            std::fwrite(hdr, sizeof hdr, 1, pf_dump);
+            std::fwrite(x_f, sizeof(float), (size_t) n_tok * (size_t) ne, pf_dump);
+            std::fwrite(ids, sizeof(int32_t), (size_t) (n_tok * k), pf_dump);
+            uint8_t rf[1024];
+            const int ne_x = (int) std::min<int64_t>(t->d.n_expert, 1024);
+            for (int e = 0; e < ne_x; ++e) rf[e] = t->d.host_res[(size_t) layer * (size_t) t->d.n_expert + (size_t) e] >= 0;
+            std::fwrite(rf, 1, (size_t) ne_x, pf_dump);
+        }
+    }
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
