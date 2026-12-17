@@ -1,0 +1,625 @@
+// src/nemochonk/nc_engine.cu - NemoChonk-Nano (Mistral 5 Nano, 95B-A7B) with most experts in host memory.
+//
+// The whole window runs as one CUDA graph on the card.  Each MoE layer routes from the state before its mixer (the
+// model's "shortcut"), so the host computes the missing experts while the card runs the mixer, the shared expert and
+// the experts it holds; the card then waits on the host's flag.
+#include "nc_kernels.cuh"
+#include "nc_quant.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include <immintrin.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+using namespace nemochonk;
+namespace {
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
+[[noreturn]] void die(const std::string& s) { fprintf(stderr, "nemochonk: %s\n", s.c_str()); fflush(stderr); _exit(1); }
+#define CK(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) die(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
+int env_int(const char* n, int d) { const char* v = getenv(n); return v && *v ? atoi(v) : d; }
+
+struct Entry { std::string dt; int64_t r = 0, c = 0, off = 0, n = 0; };
+struct Pack {
+    std::string dir, pattern;
+    std::map<std::string, Entry> e;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    void open(const std::string& d) {
+        dir = d;
+        std::ifstream in(d + "/index.txt");
+        if (!in) die("cannot read " + d + "/index.txt");
+        std::string line, k;
+        while (std::getline(in, line)) {
+            std::istringstream s(line); s >> k;
+            if (k == "pattern") { s >> pattern; continue; }
+            Entry x; s >> x.dt >> x.r >> x.c >> x.off >> x.n; e[k] = x;
+        }
+        f = CreateFileA((d + "/dense.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (f == INVALID_HANDLE_VALUE) die("cannot open dense.bin");
+    }
+    const Entry& at(const std::string& n) const { auto i = e.find(n); if (i == e.end()) die("no tensor " + n); return i->second; }
+    void read(const Entry& x, void* p) {
+        for (int64_t d = 0; d < x.n;) {
+            OVERLAPPED o{}; o.Offset = (DWORD) (x.off + d); o.OffsetHigh = (DWORD) ((x.off + d) >> 32);
+            DWORD got = 0;
+            if (!ReadFile(f, (char*) p + d, (DWORD) std::min<int64_t>(x.n - d, 64 << 20), &got, &o) || !got) die("read error in dense.bin");
+            d += got;
+        }
+    }
+    std::vector<uint16_t> bf16(const std::string& n) {
+        const Entry& x = at(n);
+        if (x.dt != "BF16") die(n + " is not BF16");
+        std::vector<uint16_t> v((size_t) x.n / 2); read(x, v.data()); return v;
+    }
+    std::vector<float> f32(const std::string& n) {
+        const Entry& x = at(n);
+        if (x.dt == "F32") { std::vector<float> v((size_t) x.n / 4); read(x, v.data()); return v; }
+        const auto h = bf16(n); std::vector<float> v(h.size());
+        for (size_t i = 0; i < h.size(); ++i) { const uint32_t u = (uint32_t) h[i] << 16; memcpy(&v[i], &u, 4); }
+        return v;
+    }
+};
+
+struct Mat { int B = 0, r = 0, c = 0; uint32_t* w = nullptr; };
+struct Layer {
+    char mix = 'M', ffn = 0;
+    int gi = -1, ai = -1, mi = -1;          // index among the GDP, attention and MoE layers
+    Wr wr_mix{}, wr_ffn{};
+    Mat in, out, w1, w2, route, up, iq;     // mixer in / out, FFN or shared expert, router + latent down, latent up, indexer q
+    float4* conv = nullptr;
+    float *alog = nullptr, *dtb = nullptr, *onorm = nullptr, *S = nullptr, *raw = nullptr, *qkv = nullptr;
+    float *ikn = nullptr, *ikb = nullptr, *iqn = nullptr, *iqb = nullptr;
+    __half *K = nullptr, *V = nullptr, *IK = nullptr;
+    float *bias = nullptr, *lnorm = nullptr;
+};
+
+__global__ void k_mean3(const float* __restrict__ R, float* __restrict__ o) {
+    const int t = blockIdx.x;
+    for (int i = threadIdx.x; i < kDim; i += 256) {
+        const float* r = R + (size_t) t * 3 * kDim + i;
+        o[t * kDim + i] = (r[0] + r[kDim] + r[2 * kDim]) / 3.f;
+    }
+}
+__global__ void k_set(int16_t* tab, int i, int v) { tab[i] = (int16_t) v; }
+struct Engine {
+    float* dbg = nullptr;
+    float* tap = nullptr; int tap_b = -1;   // NC_DBG_BLOCK
+    void tapc(int k, const float* x, int ld, int w, int T) { if (tap) CK(cudaMemcpy2DAsync(tap + (size_t) k * kMaxT * 4096, 4096 * 4, x, (size_t) ld * 4, (size_t) w * 4, T, cudaMemcpyDeviceToDevice, st)); }   // NC_DUMP_BLOCKS: the mean of the streams after each block, [40][T][3072]
+    Pack pk;
+    int ctx = 4096, slots = 0;
+    std::vector<Layer> L;                   // 40 blocks, then the MTP block
+    int n_moe = 0, n_att = 0, n_gdp = 0;
+    Mat head, mtp_in;
+    float *mtp_ne = nullptr, *mtp_nh = nullptr;
+    std::vector<uint16_t> emb;
+    size_t dense_bytes = 0;
+    float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin;
+    int *ent_slot, *sel;
+    unsigned long long* best;
+    Ctl *C, *hC;
+    int16_t *slot_tab, *hslot;              // [29][512]
+    uint8_t* pool = nullptr;
+    HostOut* HO; HostIn* HI;
+    float *hemb, *hlogits; unsigned long long* hbest;
+    uint8_t* experts = nullptr; bool pinned = false; size_t reg_end = 0;   // experts below reg_end are page-locked
+    // the adaptive cache (NC_UP > 0): after each layer, up to NC_UP experts the host just computed are copied into the
+    // slots of that layer's least used resident experts; the copies run on the copy engine while the card works
+    int dyn_up = 0; float dyn_decay = 0.97f; std::vector<float> score; cudaEvent_t ev_up = nullptr; int64_t n_up = 0;
+    int16_t* cells = nullptr; unsigned n_cell = 0;   // page-locked values for the table updates, a ring
+    cudaStream_t st = nullptr, cp = nullptr;
+    std::unique_ptr<CpuPool> cpu;
+    uint32_t seq = 0;
+    int pos = 0, spos = 0;
+    std::map<int, cudaGraphExec_t> graphs;
+    std::vector<float> prof_out;
+    FILE* trace = nullptr;         // NC_TRACE_OUT: per token, 28 layers x 10 experts as int16   // NC_PROFILE_OUT: how often each expert was chosen, [29][512] floats
+    double t_wait = 0, t_cpu = 0, t_tail = 0; int64_t n_miss = 0, n_used = 0, n_steps = 0, n_jobs = 0;
+
+    template <class T> T* dev(size_t n, bool zero = true) {
+        T* p; const size_t b = n * sizeof(T);
+        if (cudaMalloc(&p, b) != cudaSuccess) die("out of VRAM allocating " + std::to_string(b >> 20) + " MiB");
+        if (zero) CK(cudaMemset(p, 0, b));
+        return p;
+    }
+    template <class T> T* pin(size_t n) { T* p; CK(cudaHostAlloc((void**) &p, n * sizeof(T), cudaHostAllocDefault)); memset((void*) p, 0, n * sizeof(T)); return p; }
+    float* vec(const std::string& n) {
+        const auto v = pk.f32(n); float* p = dev<float>(v.size(), false);
+        CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice)); return p;
+    }
+    /// several BF16 tensors of one width stacked by rows
+    Mat mat(const std::vector<std::string>& names, int B) {
+        Mat m; m.B = B;
+        std::vector<uint16_t> a;
+        for (auto& n : names) {
+            const auto v = pk.bf16(n); a.insert(a.end(), v.begin(), v.end());
+            m.c = (int) pk.at(n).c; m.r += (int) pk.at(n).r;
+        }
+        const size_t b = mat_bytes(B, m.r, m.c);
+        std::vector<uint32_t> q(b / 4);
+        quantize_bf16(a.data(), m.r, m.c, B, q.data(), 12);
+        m.w = dev<uint32_t>(b / 4, false);
+        CK(cudaMemcpy(m.w, q.data(), b, cudaMemcpyHostToDevice));
+        dense_bytes += b;
+        return m;
+    }
+    Wr wr(const std::string& w) {
+        Wr c{};
+        const auto wl = pk.f32(w + "writer.write_logit"), rl = pk.f32(w + "writer.discount.retention_logit");
+        for (int i = 0; i < 3; ++i) { c.w[i] = 2.f / (1.f + std::exp(-wl[i])); c.r[i] = 1.f - 0.1f / (1.f + std::exp(rl[i])); }
+        return c;
+    }
+    void rd(float (&a)[3], const std::string& n) { const auto v = pk.f32(n); for (int i = 0; i < 3; ++i) a[i] = 1.f / (1.f + std::exp(-v[i])); }
+    std::map<std::string, const float*> norms;
+    const float* norm(const std::string& n) { auto& p = norms[n]; if (!p) p = vec(n); return p; }
+    /// the reads after a write: block b's mixer input and, for a MoE block, its router input; b = 40: the output
+    void next_reads(Wr& c, int b) {
+        const std::string p = "b" + std::to_string(b) + ".";
+        c.n2 = nullptr;
+        if (b == 40) { rd(c.a1, "wide_residual_readout.read_logit"); c.n1 = norm("norm.weight"); return; }
+        rd(c.a1, p + "attention_connection.reader.read_logit"); c.n1 = norm(p + "attention_norm.weight");
+        if (L[(size_t) b].ffn == 'E') { rd(c.a2, p + "shortcut_moe_reader.read_logit"); c.n2 = norm(p + "shortcut_moe_pre_norm.weight"); }
+    }
+    Wr wr_init{}, m_init{}, m_mix{}, m_ffn{};   // the MTP block keeps one plain residual (stream 0)
+
+    void load(const std::string& dir) {
+        const auto t0 = Clock::now();
+        pk.open(dir);
+        CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking));
+        for (char ch : pk.pattern) { if (ch == 'M' || ch == '*') { L.push_back({}); L.back().mix = ch; } else L.back().ffn = ch; }
+        L.push_back({}); L.back().mix = '*'; L.back().ffn = 'E';
+        const int Bg = env_int("NC_B_GDP", 8), Bs = env_int("NC_B_SHARED", 8), Bh = env_int("NC_B_HEAD", 8), Ba = env_int("NC_B_ATT", 8),
+                  Br = env_int("NC_B_ROUTE", 16), Bu = env_int("NC_B_UP", 16);
+        std::thread ex([&] { load_experts(); });
+        { const Entry& x = pk.at("tok_embeddings.weight"); emb.resize((size_t) x.n / 2); pk.read(x, emb.data()); }
+        for (size_t b = 0; b < L.size(); ++b) {
+            Layer& l = L[b]; const std::string p = "b" + std::to_string(b) + ".", a = p + "attention.";
+            if (l.ffn == 'E') l.mi = n_moe++;
+            if (l.mix == '*') {
+                l.ai = n_att++;
+                l.in = mat({a + "wq.weight", a + "wk.weight", a + "wv.weight", a + "indexer.wk.weight", a + "indexer.weights_proj.weight"}, Ba);
+                l.iq = mat({a + "indexer.wq_b.weight"}, Ba);
+                l.ikn = vec(a + "indexer.k_norm.weight"); l.ikb = vec(a + "indexer.k_norm.bias");
+                l.iqn = vec(a + "indexer.q_input_norm.weight"); l.iqb = vec(a + "indexer.q_input_norm.bias");
+                l.K = dev<__half>((size_t) ctx * 256); l.V = dev<__half>((size_t) ctx * 256); l.IK = dev<__half>((size_t) ctx * 128);
+            } else {
+                l.gi = n_gdp++;
+                l.in = mat({a + "wq.weight", a + "wk.weight", a + "wv.weight", a + "wo_gate.weight", a + "w_decay.weight", a + "w_beta.weight"}, Bg);
+                std::vector<float> cw;
+                for (const char* q : {"q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"}) { const auto v = pk.f32(a + q); cw.insert(cw.end(), v.begin(), v.end()); }
+                l.conv = (float4*) dev<float>(cw.size(), false); CK(cudaMemcpy(l.conv, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice));
+                l.alog = vec(a + "decay.A_log"); l.dtb = vec(a + "decay.dt_bias"); l.onorm = vec(a + "o_norm.weight");
+                l.S = dev<float>((size_t) kHeads * kVd * kKd); l.raw = dev<float>((size_t) kRing * kRaw); l.qkv = dev<float>((size_t) kRing * kHeads * kQkv);
+            }
+            l.out = mat({a + "wo.weight"}, l.mix == '*' ? Ba : Bg);
+            if (l.ffn == 'E') {
+                l.w1 = mat({p + "shared_experts.w1.weight"}, Bs); l.w2 = mat({p + "shared_experts.w2.weight"}, Bs);
+                l.route = mat({p + "gate.weight", p + "routed_expert_down_proj.weight"}, Br); l.up = mat({p + "routed_expert_up_proj.weight"}, Bu);
+                l.bias = vec(p + "router_biases"); l.lnorm = vec(p + "routed_expert_norm.weight");
+            } else if (l.ffn == '-') {
+                l.w1 = mat({p + "ffn.ffn.w1.weight"}, Bs); l.w2 = mat({p + "ffn.ffn.w2.weight"}, Bs);
+            }
+        }
+        head = mat({"output.weight"}, Bh); mtp_in = mat({"mtp_linear.weight"}, Ba);
+        wr_init.r[0] = -1.f; next_reads(wr_init, 0);
+        for (int b = 0; b < 40; ++b) {
+            Layer& l = L[(size_t) b]; const std::string p = "b" + std::to_string(b) + ".";
+            l.wr_mix = wr(p + "attention_connection.");
+            if (!l.ffn) { next_reads(l.wr_mix, b + 1); continue; }
+            rd(l.wr_mix.a1, p + "ffn_connection.reader.read_logit"); l.wr_mix.n1 = norm(p + "ffn_norm.weight"); l.wr_mix.n2 = nullptr;
+            l.wr_ffn = wr(p + "ffn_connection."); next_reads(l.wr_ffn, b + 1);
+        }
+        for (Wr* c : {&m_init, &m_mix, &m_ffn}) { c->a1[0] = c->a2[0] = 1.f; for (int i = 0; i < 3; ++i) c->r[i] = c->w[i] = 1.f; c->n2 = nullptr; }
+        m_init.r[0] = -1.f; m_init.n1 = norm("b40.attention_norm.weight"); m_init.n2 = norm("b40.shortcut_moe_pre_norm.weight");
+        m_mix.n1 = norm("b40.ffn_norm.weight"); m_ffn.n1 = norm("mtp_norm.weight");
+        mtp_ne = vec("mtp_norm_e.weight"); mtp_nh = vec("mtp_norm_h.weight");
+        const size_t T = kMaxT;
+        R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
+        mix = dev<float>(T * kDim); h1 = dev<float>(T * 12288); sh = dev<float>(T * kDim); acc = dev<float>(T * kLat); z = dev<float>(T * kLat);
+        up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>(T * 262144);
+        mq = dev<float>(T * kMqaRows); part = dev<float>(T * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
+        ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw);
+        ent_slot = dev<int>(kEnt); sel = dev<int>(T * kTopAtt); best = dev<unsigned long long>(T); C = dev<Ctl>(1);
+        slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
+        hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
+        hemb = pin<float>(T * kDim); hlogits = pin<float>(T * 262144); hbest = pin<unsigned long long>(T);
+        fprintf(stderr, "dense weights %.2f GiB in VRAM (%.1f s)\n", dense_bytes / 1073741824.0, ms_since(t0) / 1e3);
+        ex.join();
+        fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
+        cpu.reset(new CpuPool(env_int("NC_THREADS", 0)));
+        place();
+    }
+    void load_experts() {
+        const size_t n = (size_t) 29 * kExperts * kRec;
+        experts = (uint8_t*) VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!experts) die("cannot allocate host memory for the experts");
+        std::atomic<size_t> next{0};
+        const size_t step = 64 << 20;
+        auto rdr = [&] {
+            HANDLE f = CreateFileA((pk.dir + "/experts.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+            if (f == INVALID_HANDLE_VALUE) die("cannot open experts.bin");
+            for (size_t o; (o = next.fetch_add(step)) < n;) {
+                OVERLAPPED v{}; v.Offset = (DWORD) o; v.OffsetHigh = (DWORD) (o >> 32);
+                const DWORD want = (DWORD) std::min(step, n - o); DWORD got = 0;
+                if (!ReadFile(f, experts + o, want, &got, &v) || got != want) die("read error in experts.bin");
+            }
+            CloseHandle(f);
+        };
+        std::vector<std::thread> t;
+        for (int i = 0; i < 4; ++i) t.emplace_back(rdr);
+        for (auto& i : t) i.join();
+        // registered in pieces of whole experts (a copy may not span two registrations); what Windows refuses stays pageable
+        pinned = env_int("NC_PIN", 1) != 0;
+        const size_t piece = (size_t) 320 * kRec;
+        for (size_t o = 0; o < n && pinned; o += piece)
+            if (cudaHostRegister(experts + o, std::min(piece, n - o), cudaHostRegisterDefault) != cudaSuccess) {
+                fprintf(stderr, "host registration stopped at %.1f GiB of %.1f\n", o / 1073741824.0, n / 1073741824.0);
+                pinned = false; cudaGetLastError();
+            } else reg_end = o + std::min(piece, n - o);
+    }
+    const uint8_t* rec(int l, int e) const { return experts + ((size_t) l * kExperts + e) * kRec; }
+    void place() {
+        size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
+        const size_t keep = (size_t) env_int("NC_VRAM_RESERVE_MIB", 400) << 20;
+        slots = env_int("NC_SLOTS", -1);
+        if (slots < 0) slots = fr > keep ? (int) ((fr - keep) / kRec) : 0;
+        pool = slots ? dev<uint8_t>((size_t) slots * kRec, false) : nullptr;
+        for (int i = 0; i < n_moe * kExperts; ++i) hslot[i] = -1;
+        std::vector<std::pair<float, int>> o;
+        std::vector<float> prof((size_t) n_moe * kExperts, 0.f);
+        if (const char* f = getenv("NC_PROFILE")) { std::ifstream in(f, std::ios::binary); in.read((char*) prof.data(), (std::streamsize) prof.size() * 4); }
+        // without a profile: the same number of experts per layer
+        for (int i = 0; i < n_moe * kExperts; ++i) o.push_back({prof[(size_t) i] - 1e-6f * (float) (i % kExperts), i});
+        std::sort(o.begin(), o.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        for (int s = 0; s < slots; ++s) {
+            hslot[o[(size_t) s].second] = (int16_t) s;
+            CK(cudaMemcpy(pool + (size_t) s * kRec, experts + (size_t) o[(size_t) s].second * kRec, kRec, cudaMemcpyHostToDevice));
+        }
+        CK(cudaMemcpy(slot_tab, hslot, sizeof(int16_t) * n_moe * kExperts, cudaMemcpyHostToDevice));
+        dyn_up = env_int("NC_UP", 12); dyn_decay = (float) atof(getenv("NC_DECAY") ? getenv("NC_DECAY") : "0.97");
+        // the profile is a prior: the mean expert starts at NC_PRIOR (in uses)
+        double tot_p = 0; for (float v : prof) tot_p += v;
+        const float pr = (float) atof(getenv("NC_PRIOR") ? getenv("NC_PRIOR") : "0.02");
+        score.assign(prof.size(), 0.f);
+        if (tot_p > 0) for (size_t i = 0; i < prof.size(); ++i) score[i] = pr * prof[i] / (float) (tot_p / prof.size());
+        CK(cudaEventCreateWithFlags(&ev_up, cudaEventDisableTiming));
+        cells = pin<int16_t>(1 << 16); used_now.assign((size_t) n_moe * kExperts, 0);
+        CK(cudaMemGetInfo(&fr, &tot));
+        fprintf(stderr, "%d expert slots in VRAM of %d (%.1f %%), %.0f MiB free\n", slots, n_moe * kExperts, 100.0 * slots / (n_moe * kExperts), fr / 1048576.0);
+    }
+    void reset() {
+        pos = spos = 0;
+        for (auto& l : L)
+            if (l.S) { CK(cudaMemset(l.S, 0, sizeof(float) * kHeads * kVd * kKd)); CK(cudaMemset(l.raw, 0, sizeof(float) * kRing * kRaw)); }
+    }
+    void gv(const Mat& m, int act, const float* x, int ldx, float* y, int ldy, int T) { gemv(m.B, act, m.w, x, ldx, y, ldy, m.r, m.c, T, st); }
+
+    // NC_PROF=1 (with NC_GRAPH=0): card time per kernel group, from events between the groups
+    bool prof_on = false; std::vector<cudaEvent_t> evs; std::vector<int> cats; int nev = 0; double cat_ms[32] = {};
+    void P(int c) {
+        if (!prof_on) return;
+        if (nev == (int) evs.size()) { evs.push_back(nullptr); CK(cudaEventCreate(&evs.back())); cats.push_back(0); }
+        CK(cudaEventRecord(evs[(size_t) nev], st)); cats[(size_t) nev++] = c;
+    }
+    void prof_collect() {
+        if (!prof_on || nev < 2) { nev = 0; return; }
+        CK(cudaEventSynchronize(evs[(size_t) nev - 1]));
+        for (int i = 0; i + 1 < nev; ++i) { float ms; CK(cudaEventElapsedTime(&ms, evs[(size_t) i], evs[(size_t) i + 1])); cat_ms[cats[(size_t) i]] += ms; }
+        nev = 0;
+    }
+    void mixer(Layer& l, const float* x, int T) {
+        if (l.mix == 'M') {
+            P(0);
+            gv(l.in, 0, x, kDim, rawlin, kRaw, T);
+            P(1);
+            k_ring<<<T * 19, 256, 0, st>>>(rawlin, C, l.raw);
+            P(2);
+            k_conv<<<T * kHeads, 128, 0, st>>>(l.raw, l.conv, l.alog, l.dtb, C, l.qkv);
+            P(3);
+            k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, l.raw, l.onorm, C, T, att);
+            P(4);
+            gv(l.out, 0, att, 1536, mix, kDim, T);
+        } else {
+            P(5);
+            gv(l.in, 0, x, kDim, mq, kMqaRows, T);
+            P(6);
+            k_kvput<<<T, 128, 0, st>>>(mq, kMqaRows, l.ikn, l.ikb, C, l.K, l.V, l.IK);
+            P(7);
+            k_att1v<<<T * kAttBlocks, 256, 0, st>>>(mq, kMqaRows, l.K, l.V, sel, C, part);
+            P(8);
+            k_att2<<<T * 16, 256, 0, st>>>(part, C, att);
+            P(9);
+            gv(l.out, 0, att, 4096, mix, kDim, T);
+        }
+    }
+    void moe_begin(Layer& l, int T) {
+        P(10);
+        gv(l.route, 0, xs, kDim, rt, 1280, T);
+        P(11);
+        k_route<<<T, 128, 0, st>>>(rt, l.bias, slot_tab + (size_t) l.mi * kExperts, HO + l.mi, C, ent_slot, ent_w, acc);
+    }
+    void moe_end(Layer& l, int T) {
+        P(12);
+        gv(l.w1, kActReluSq, xf, kDim, h1, 12288, T); gv(l.w2, 0, h1, 12288, sh, kDim, T);
+        if (slots) {
+            P(14);
+            static const bool v1 = env_int("NC_EXP_V1", 0) != 0;
+            if (v1) {
+                k_exp1<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att);
+                k_exp2<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
+            } else {
+                k_exp1v<<<T * kTopK * 32, 256, 0, st>>>(pool, ent_slot, rt, att);
+                k_exp2v<<<T * kTopK * 6 * kE2vParts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
+            }
+        }
+        P(15);
+        k_moe_fin<<<T, 256, 0, st>>>(acc, HI + l.mi, C, l.lnorm, z);
+        P(16);
+        gv(l.up, 0, z, kLat, up2, kDim, T);
+    }
+    void enqueue_trunk(int T) {
+        CK(cudaMemcpyAsync(C, hC, sizeof(Ctl), cudaMemcpyHostToDevice, st));
+        k_wrT<768><<<T, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
+        for (int b = 0; b < 40; ++b) {
+            Layer& l = L[(size_t) b];
+            const bool tp = b == tap_b;
+            if (tp) { tapc(0, xa, kDim, kDim, T); tapc(1, xs, kDim, kDim, T); }
+            if (l.ffn == 'E') moe_begin(l, T);
+            mixer(l, xa, T);
+            if (tp) { tapc(2, mix, kDim, kDim, T); tapc(3, rt, 1280, 1280, T); }
+            float* o1 = b == 39 ? hid : xa;
+            P(17);
+            k_wrT<768><<<T, 768, 0, st>>>(R, mix, nullptr, kDim, l.wr_mix, l.ffn ? xf : o1, xs);
+            if (l.ffn == 'E') {
+                moe_end(l, T);
+                if (tp) { tapc(4, xf, kDim, kDim, T); tapc(5, sh, kDim, kDim, T); tapc(6, z, kLat, kLat, T); tapc(7, up2, kDim, kDim, T); }
+                P(17);
+                k_wrT<768><<<T, 768, 0, st>>>(R, sh, up2, kDim, l.wr_ffn, o1, xs);
+            } else if (l.ffn == '-') {
+                P(18);
+                gv(l.w1, kActReluSq, xf, kDim, h1, 12288, T); gv(l.w2, 0, h1, 12288, sh, kDim, T);
+                P(17);
+                k_wrT<768><<<T, 768, 0, st>>>(R, sh, nullptr, kDim, l.wr_ffn, o1, xs);
+            }
+            if (dbg) k_mean3<<<T, 256, 0, st>>>(R, dbg + (size_t) b * kMaxT * kDim);
+        }
+        enqueue_head(hid, T);
+    }
+    void enqueue_head(const float* x, int T) {
+        P(19);
+        gv(head, 0, x, kDim, logits, 262144, T);
+        CK(cudaMemsetAsync(best, 0, 8 * kMaxT, st));
+        P(20);
+        k_argmax<<<T * 32, 256, 0, st>>>(logits, 262144, 262144, best);
+        CK(cudaMemcpyAsync(hbest, best, 8 * (size_t) T, cudaMemcpyDeviceToHost, st));
+        P(21);
+    }
+    /// The MTP block: h_t (the trunk's normed output, in hid) with token t+1 (hemb) -> logits for token t+2.
+    void enqueue_mtp(int T) {
+        CK(cudaMemcpyAsync(C, hC, sizeof(Ctl), cudaMemcpyHostToDevice, st));
+        k_rms<<<T, 256, 0, st>>>(hemb, kDim, mtp_ne, kDim, eh, 2 * kDim);
+        k_rms<<<T, 256, 0, st>>>(hid, kDim, mtp_nh, kDim, eh + kDim, 2 * kDim);
+        gv(mtp_in, 0, eh, 2 * kDim, mix, kDim, T);
+        k_wrT<768><<<T, 768, 0, st>>>(R, mix, nullptr, kDim, m_init, xa, xs);
+        Layer& l = L[40];
+        moe_begin(l, T); mixer(l, xa, T);
+        k_wrT<768><<<T, 768, 0, st>>>(R, mix, nullptr, kDim, m_mix, xf, xs);
+        moe_end(l, T);
+        k_wrT<768><<<T, 768, 0, st>>>(R, sh, up2, kDim, m_ffn, hid, xs);
+        enqueue_head(hid, T);
+    }
+    void launch(int key, int T) {
+        static const bool use = env_int("NC_GRAPH", 1) != 0;
+        auto enq = [&] { if (key >= 100) enqueue_mtp(T); else enqueue_trunk(T); };
+        if (!use) { enq(); cudaStreamQuery(st); return; }
+        auto& g = graphs[key];
+        if (!g) {
+            cudaGraph_t gr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed)); enq(); CK(cudaStreamEndCapture(st, &gr));
+            CK(cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0)); CK(cudaGraphDestroy(gr));
+        }
+        CK(cudaGraphLaunch(g, st)); cudaStreamQuery(st);
+    }
+    void put_emb(const int* tok, int T) {
+        for (int t = 0; t < T; ++t) {
+            const uint16_t* s = emb.data() + (size_t) tok[t] * kDim; float* d = hemb + (size_t) t * kDim;
+            for (int i = 0; i < kDim; i += 16)
+                _mm512_storeu_ps(d + i, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*) (s + i))), 16)));
+        }
+    }
+    void serve_moe(int mi, int T) {
+        HostOut& H = HO[mi];
+        auto a = Clock::now();
+        for (int t = 0, n = 0; t < T; ++t)
+            while (H.seq[t] != seq) {
+                _mm_pause();
+                if ((++n & 0xfffff) == 0 && cudaStreamQuery(st) != cudaErrorNotReady && H.seq[t] != seq)
+                    die("the card stopped before MoE layer " + std::to_string(mi) + ": " + cudaGetErrorString(cudaGetLastError()));
+            }
+        t_wait += ms_since(a); a = Clock::now();
+        CpuJob j[kEnt]; int n = 0; int16_t at[kExperts]; memset(at, -1, sizeof at);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < kTopK; ++k) {
+                const int e = H.id[t][k]; ++n_used;
+                if (!prof_out.empty()) prof_out[(size_t) mi * kExperts + (e < 0 ? -1 - e : e)] += 1.f;
+                if (e < 0) continue;
+                ++n_miss;
+                if (at[e] < 0) { at[e] = (int16_t) n; j[n].rec = rec(mi, e); j[n++].nt = 0; }
+                CpuJob& J = j[at[e]]; J.tok[J.nt] = t; J.w[J.nt++] = H.w[t][k];
+            }
+        n_jobs += n;
+        if (trace && mi < 28)
+            for (int t = 0; t < T; ++t) { int16_t v[kTopK]; for (int k = 0; k < kTopK; ++k) { const int e = H.id[t][k]; v[k] = (int16_t) (e < 0 ? -1 - e : e); } fwrite(v, 2, kTopK, trace); }
+        static const bool nocpu = env_int("NC_NOCPU", 0) != 0;   // timing test only: the host's share is left out
+        if (!nocpu) cpu->run(&H.lat[0][0], T, j, n, &HI[mi].y[0][0]);
+        if (getenv("NC_TRACE") && n_steps == 0 && mi < 2) {
+            double sy = 0, sl = 0; for (int i = 0; i < kLat; ++i) sy += std::fabs(HI[mi].y[0][i]), sl += std::fabs(H.lat[0][i]);
+            fprintf(stderr, "layer %d: %d jobs, |lat| %.3f |y| %.3f ids %d %d %d w %.3f\n", mi, n, sl, sy, H.id[0][0], H.id[0][1], H.id[0][2], H.w[0][0]);
+        }
+        _mm_sfence(); HI[mi].seq = seq; _mm_sfence();
+        t_cpu += ms_since(a);
+        if (dyn_up && slots) adapt(mi, T);
+    }
+    /// the ring is safe: each step waits for the last step's copies, and a step makes far fewer than 65536 updates
+    void set_tab(int i, int v) {
+        int16_t* c = cells + (n_cell++ & 0xffff); *c = (int16_t) v;
+        CK(cudaMemcpyAsync(slot_tab + i, c, 2, cudaMemcpyHostToDevice, cp));
+    }
+    /// After each layer: the scores move and the experts the host computed become candidates.  The copies wait for flush().
+    std::vector<uint8_t> used_now; std::vector<std::pair<float, int>> pend;
+    void adapt(int mi, int T) {
+        const HostOut& H = HO[mi];
+        float* sc = score.data() + (size_t) mi * kExperts;
+        uint8_t* u = used_now.data() + (size_t) mi * kExperts;
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < kTopK; ++k) {
+                const int id = H.id[t][k], e = id < 0 ? -1 - id : id;
+                if (!u[e]) { u[e] = 1; sc[e] += 1.f; if (id >= 0) pend.push_back({0.f, mi * kExperts + e}); }
+            }
+    }
+    /// After the last MoE layer of a step, while the card computes the head: the best candidates replace the least used
+    /// resident experts of their layer that this step did not use.  The copies share PCIe with nothing then.
+    void flush() {
+        for (auto& c : pend) c.first = score[(size_t) c.second];
+        std::sort(pend.begin(), pend.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        static const bool nocopy = env_int("NC_NOCOPY", 0) != 0;   // timing test only: wrong results
+        int n = 0;
+        for (auto& c : pend) {
+            if (n >= dyn_up) break;
+            const int mi = c.second / kExperts, e = c.second % kExperts;
+            if (((size_t) c.second + 1) * kRec > reg_end) continue;     // only page-locked memory copies in the background
+            const float* sc = score.data() + (size_t) mi * kExperts; int16_t* hs = hslot + (size_t) mi * kExperts;
+            const uint8_t* u = used_now.data() + (size_t) mi * kExperts;
+            int v = -1;
+            for (int i = 0; i < kExperts; ++i) if (hs[i] >= 0 && !u[i] && (v < 0 || sc[i] < sc[v])) v = i;
+            if (v < 0 || sc[v] >= sc[e]) continue;
+            const int sl = hs[v]; hs[v] = -1; hs[e] = (int16_t) sl;
+            set_tab(mi * kExperts + v, -1);
+            if (!nocopy) CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, rec(mi, e), kRec, cudaMemcpyHostToDevice, cp));
+            set_tab(mi * kExperts + e, sl);
+            ++n; ++n_up;
+        }
+        pend.clear(); std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
+    }
+    void finish() {
+        const auto a = Clock::now();
+        cudaError_t e;
+        while ((e = cudaStreamQuery(st)) == cudaErrorNotReady) _mm_pause();
+        CK(e); t_tail += ms_since(a);
+    }
+    /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
+    void step(const int* tok, int T) {
+        hC->pos = pos; hC->spos = spos; hC->seq = ++seq;
+        put_emb(tok, T);
+        if (dyn_up && slots) {
+            // the last step's copies end before this step routes; the scores fade once per step
+            static const bool nowait = env_int("NC_NOWAIT", 0) != 0;   // timing test only: unsafe
+            if (!nowait) { CK(cudaEventRecord(ev_up, cp)); CK(cudaStreamWaitEvent(st, ev_up, 0)); }
+            for (float& v : score) v *= dyn_decay;
+        }
+        launch(T, T);
+        for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
+        if (dyn_up && slots) flush();
+        finish(); prof_collect();
+        spos = pos; ++n_steps;
+    }
+    /// The MTP block over the T rows of the last trunk step: tok_next[t] is the token after row t.  Same pos as that step.
+    void mtp_step(const int* tok_next, int T) {
+        hC->pos = pos; hC->spos = spos; hC->seq = ++seq;
+        put_emb(tok_next, T);
+        launch(100 + T, T);
+        serve_moe(n_moe - 1, T);
+        finish();
+    }
+    int best_of(int t) const { return (int) (0xffffffffu - (uint32_t) hbest[t]); }
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string dir, ids, dump, dump_mtp; int n = 64, ctx = 4096, win = 4;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
+        if (a == "--pack") dir = v(); else if (a == "--ids") ids = v(); else if (a == "--dump") dump = v(); else if (a == "--dump-mtp") dump_mtp = v();
+        else if (a == "--n") n = atoi(v().c_str()); else if (a == "--ctx") ctx = atoi(v().c_str()); else if (a == "--win") win = atoi(v().c_str());
+        else die("unknown option " + a);
+    }
+    static Engine E; E.ctx = ctx; E.load(dir);
+    FILE* bf = getenv("NC_DUMP_BLOCKS") ? fopen(getenv("NC_DUMP_BLOCKS"), "wb") : nullptr;
+    std::vector<float> hb((size_t) 40 * kMaxT * kDim);
+    if (bf) E.dbg = E.dev<float>(hb.size());
+    if (getenv("NC_DBG_BLOCK")) { E.tap_b = atoi(getenv("NC_DBG_BLOCK")); E.tap = E.dev<float>((size_t) 8 * kMaxT * 4096); }
+    std::vector<int> tok;
+    { std::ifstream f(ids); std::string s; while (std::getline(f, s, ',')) tok.push_back(atoi(s.c_str())); }
+    E.cpu->awake(true);
+    if (getenv("NC_TRACE_OUT")) E.trace = fopen(getenv("NC_TRACE_OUT"), "ab");
+    E.prof_on = env_int("NC_PROF", 0) != 0;
+    if (getenv("NC_PROFILE_OUT")) E.prof_out.assign((size_t) E.n_moe * kExperts, 0.f);
+    FILE* df = dump.empty() ? nullptr : fopen(dump.c_str(), "wb");
+    FILE* mf = dump_mtp.empty() ? nullptr : fopen(dump_mtp.c_str(), "wb");
+    auto t0 = Clock::now();
+    int nx = 0;
+    for (size_t i = 0; i < tok.size();) {
+        const int T = (int) std::min<size_t>((size_t) win, tok.size() - i);
+        E.step(tok.data() + i, T);
+        if (df) { CK(cudaMemcpy(E.hlogits, E.logits, (size_t) T * 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, (size_t) T * 262144, df); }
+        nx = E.best_of(T - 1);
+        if (mf) {
+            const int m = (int) std::min<size_t>((size_t) T, tok.size() - i - 1);
+            if (m > 0) {
+                E.mtp_step(tok.data() + i + 1, m);
+                CK(cudaMemcpy(E.hlogits, E.logits, (size_t) m * 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, (size_t) m * 262144, mf);
+            }
+        }
+        E.pos += T; i += T;
+        if (bf) {
+            CK(cudaMemcpy(hb.data(), E.dbg, hb.size() * 4, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; ++t) for (int b = 0; b < 40; ++b) fwrite(&hb[((size_t) b * kMaxT + t) * kDim], 4, kDim, bf);
+        }
+        if (E.tap && i == (size_t) T) {
+            std::vector<float> h((size_t) 8 * kMaxT * 4096);
+            CK(cudaMemcpy(h.data(), E.tap, h.size() * 4, cudaMemcpyDeviceToHost));
+            FILE* tf = fopen("tap.f32", "wb"); fwrite(h.data(), 4, h.size(), tf); fclose(tf);
+        }
+    }
+    if (df) fclose(df);
+    if (mf) fclose(mf);
+    fprintf(stderr, "prompt %zu tokens, %.1f tok/s\n", tok.size(), tok.size() / ms_since(t0) * 1e3);
+    std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
+    E.t_wait = E.t_cpu = E.t_tail = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0;
+    t0 = Clock::now();
+    for (int i = 0; i < n; ++i) { printf("%d%s", nx, i + 1 < n ? "," : "\n"); E.step(&nx, 1); E.pos++; nx = E.best_of(0); }
+    const double ms = ms_since(t0);
+    fprintf(stderr, "decode %d tokens, %.1f tok/s, %.2f ms/token: wait card %.2f, host experts %.2f, tail %.2f; experts in VRAM %.1f %%, %.1f copied in per token\n", n,
+            n / ms * 1e3, ms / n, E.t_wait / n, E.t_cpu / n, E.t_tail / n, 100.0 - 100.0 * (double) E.n_miss / (double) std::max<int64_t>(1, E.n_used), (double) E.n_up / n);
+    if (E.trace) fclose(E.trace);
+    if (E.prof_on) {
+        static const char* nm[] = {"gdp in", "gdp ring", "gdp conv", "gdp scan", "gdp out", "mqa in", "mqa kvput", "mqa att1", "mqa att2", "mqa out",
+                                   "route gemv", "k_route", "shared w1+w2", "-", "experts", "moe_fin", "latent up", "k_wr", "dense ffn", "head", "argmax"};
+        double tot = 0; for (int i = 0; i < 21; ++i) tot += E.cat_ms[i];
+        for (int i = 0; i < 21; ++i) if (E.cat_ms[i] > 0) fprintf(stderr, "  %-14s %6.3f ms/token %5.1f %%\n", nm[i], E.cat_ms[i] / n, 100 * E.cat_ms[i] / tot);
+        fprintf(stderr, "  total          %6.3f ms/token\n", tot / n);
+    }
+    if (!E.prof_out.empty()) {
+        // the profile is read with fresh counts added: an existing file is accumulated into
+        std::vector<float> old(E.prof_out.size(), 0.f);
+        if (FILE* f = fopen(getenv("NC_PROFILE_OUT"), "rb")) { fread(old.data(), 4, old.size(), f); fclose(f); }
+        for (size_t i = 0; i < old.size(); ++i) old[i] += E.prof_out[i];
+        FILE* f = fopen(getenv("NC_PROFILE_OUT"), "wb"); fwrite(old.data(), 4, old.size(), f); fclose(f);
+    }
+    fflush(stdout); fflush(stderr); _exit(0);
+}
