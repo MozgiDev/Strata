@@ -104,7 +104,7 @@ struct Engine {
     int ctx = 4096, slots = 0;
     std::vector<Layer> L;                   // 40 blocks, then the MTP block
     int n_moe = 0, n_att = 0, n_gdp = 0;
-    Mat head, mtp_in;
+    Mat head, mtp_in, draft_head; int draft_v = 262144;
     float *mtp_ne = nullptr, *mtp_nh = nullptr;
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
@@ -142,13 +142,14 @@ struct Engine {
         CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice)); return p;
     }
     /// several BF16 tensors of one width stacked by rows
-    Mat mat(const std::vector<std::string>& names, int B) {
+    Mat mat(const std::vector<std::string>& names, int B, int max_rows = 0) {
         Mat m; m.B = B;
         std::vector<uint16_t> a;
         for (auto& n : names) {
             const auto v = pk.bf16(n); a.insert(a.end(), v.begin(), v.end());
             m.c = (int) pk.at(n).c; m.r += (int) pk.at(n).r;
         }
+        if (max_rows && m.r > max_rows) { m.r = max_rows; a.resize((size_t) m.r * m.c); }
         const size_t b = mat_bytes(B, m.r, m.c);
         std::vector<uint32_t> q(b / 4);
         quantize_bf16(a.data(), m.r, m.c, B, q.data(), 12);
@@ -182,7 +183,7 @@ struct Engine {
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking));
         for (char ch : pk.pattern) { if (ch == 'M' || ch == '*') { L.push_back({}); L.back().mix = ch; } else L.back().ffn = ch; }
         L.push_back({}); L.back().mix = '*'; L.back().ffn = 'E';
-        const int Bg = env_int("NC_B_GDP", 8), Bs = env_int("NC_B_SHARED", 8), Bh = env_int("NC_B_HEAD", 8), Ba = env_int("NC_B_ATT", 8),
+        const int Bg = env_int("NC_B_GDP", 8), Bs = env_int("NC_B_SHARED", 8), Bh = env_int("NC_B_HEAD", 6), Ba = env_int("NC_B_ATT", 8),
                   Br = env_int("NC_B_ROUTE", 16), Bu = env_int("NC_B_UP", 16);
         std::thread ex([&] { load_experts(); });
         { const Entry& x = pk.at("tok_embeddings.weight"); emb.resize((size_t) x.n / 2); pk.read(x, emb.data()); }
@@ -214,7 +215,10 @@ struct Engine {
                 l.w1 = mat({p + "ffn.ffn.w1.weight"}, Bs); l.w2 = mat({p + "ffn.ffn.w2.weight"}, Bs);
             }
         }
-        head = mat({"output.weight"}, Bh); mtp_in = mat({"mtp_linear.weight"}, Ba);
+        head = mat({"output.weight"}, Bh);
+        // the MTP draft's own head: the first NC_DRAFT_VOCAB tokens (tekken numbers them by rank), NC_B_DRAFT bits
+        draft_v = env_int("NC_DRAFT_VOCAB", 65536);
+        draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); mtp_in = mat({"mtp_linear.weight"}, Ba);
         wr_init.r[0] = -1.f; next_reads(wr_init, 0);
         for (int b = 0; b < 40; ++b) {
             Layer& l = L[(size_t) b]; const std::string p = "b" + std::to_string(b) + ".";
@@ -399,12 +403,13 @@ struct Engine {
         }
         enqueue_head(hid, T);
     }
-    void enqueue_head(const float* x, int T) {
+    void enqueue_head(const float* x, int T, bool draft = false) {
+        const Mat& h = draft ? draft_head : head;
         P(19);
-        gv(head, 0, x, kDim, logits, 262144, T);
+        gv(h, 0, x, kDim, logits, 262144, T);
         CK(cudaMemsetAsync(best, 0, 8 * kMaxT, st));
         P(20);
-        k_argmax<<<T * 32, 256, 0, st>>>(logits, 262144, 262144, best);
+        k_argmax<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best);
         CK(cudaMemcpyAsync(hbest, best, 8 * (size_t) T, cudaMemcpyDeviceToHost, st));
         P(21);
     }
@@ -420,7 +425,7 @@ struct Engine {
         k_wrT<768><<<T, 768, 0, st>>>(R, mix, nullptr, kDim, m_mix, xf, xs);
         moe_end(l, T);
         k_wrT<768><<<T, 768, 0, st>>>(R, sh, up2, kDim, m_ffn, hid, xs);
-        enqueue_head(hid, T);
+        enqueue_head(hid, T, true);
     }
     void launch(int key, int T) {
         static const bool use = env_int("NC_GRAPH", 1) != 0;
@@ -602,10 +607,37 @@ int main(int argc, char** argv) {
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
     E.t_wait = E.t_cpu = E.t_tail = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0;
     t0 = Clock::now();
-    for (int i = 0; i < n; ++i) { printf("%d%s", nx, i + 1 < n ? "," : "\n"); E.step(&nx, 1); E.pos++; nx = E.best_of(0); }
+    // NC_MTP=1: one draft from the MTP block, checked in a window of two.  The text is the same as without it.
+    const bool use_mtp = env_int("NC_MTP", 0) != 0;
+    int64_t n_draft = 0, n_acc = 0;
+    if (!use_mtp)
+        for (int i = 0; i < n; ++i) { printf("%d%s", nx, i + 1 < n ? "," : "\n"); E.step(&nx, 1); E.pos++; nx = E.best_of(0); }
+    else {
+        int d = -1, emitted = 0;
+        auto emit = [&](int tk) { if (emitted < n) printf("%d%s", tk, ++emitted < n ? "," : "\n"); };
+        while (emitted < n) {
+            const int tk[2] = {nx, d};
+            const int T = d < 0 ? 1 : 2;
+            E.step(tk, T);
+            const int g0 = E.best_of(0);
+            emit(nx);
+            int mt;
+            if (T == 2) ++n_draft;
+            if (T == 2 && g0 == d) {
+                ++n_acc; emit(d);
+                const int g1 = E.best_of(1), nt[2] = {d, g1};
+                E.mtp_step(nt, 2); mt = 2; E.pos += 2; nx = g1;
+            } else {
+                const int nt[1] = {g0};
+                E.mtp_step(nt, 1); mt = 1; E.pos += 1; nx = g0;
+            }
+            d = E.best_of(mt - 1);
+        }
+    }
     const double ms = ms_since(t0);
     fprintf(stderr, "decode %d tokens, %.1f tok/s, %.2f ms/token: wait card %.2f, host experts %.2f, tail %.2f; experts in VRAM %.1f %%, %.1f copied in per token\n", n,
             n / ms * 1e3, ms / n, E.t_wait / n, E.t_cpu / n, E.t_tail / n, 100.0 - 100.0 * (double) E.n_miss / (double) std::max<int64_t>(1, E.n_used), (double) E.n_up / n);
+    if (use_mtp) fprintf(stderr, "MTP: %lld drafts, %.1f %% accepted, %.2f tokens per step\n", (long long) n_draft, 100.0 * n_acc / std::max<int64_t>(1, n_draft), (double) n / std::max<int64_t>(1, E.n_steps));
     if (E.trace) fclose(E.trace);
     if (E.prof_on) {
         static const char* nm[] = {"gdp in", "gdp ring", "gdp conv", "gdp scan", "gdp out", "mqa in", "mqa kvput", "mqa att1", "mqa att2", "mqa out",
