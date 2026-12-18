@@ -143,7 +143,8 @@ struct Engine {
     std::unique_ptr<CpuPool> cpu;
     uint32_t seq = 0;
     int pos = 0, spos = 0;
-    float lthr = 0.f;   // sampling candidates: logit >= best + lthr
+    float lthr = 0.f;
+    bool nohead = false, nh_now = false;   // nohead: a prompt window whose logits nobody reads (no head, no draft head)   // sampling candidates: logit >= best + lthr
     std::map<int, cudaGraphExec_t> graphs;
     std::vector<float> prof_out;
     FILE* trace = nullptr;         // NC_TRACE_OUT: per token, 28 layers x 10 experts as int16   // NC_PROFILE_OUT: how often each expert was chosen, [29][512] floats
@@ -460,7 +461,7 @@ struct Engine {
             }
             if (dbg) k_mean3<<<T, 256, 0, st>>>(R, dbg + (size_t) b * kMaxT * kDim);
         }
-        enqueue_head(hid, T);
+        if (!nh_now) enqueue_head(hid, T);
     }
     void enqueue_head(const float* x, int T, bool draft = false) {
         const Mat& h = draft ? draft_head : head;
@@ -488,12 +489,17 @@ struct Engine {
         k_wrT<768><<<T, 768, 0, st>>>(R, mix, nullptr, kDim, m_mix, xf, xs);
         moe_end(l, T);
         k_wrT<768><<<T, 768, 0, st>>>(R, sh, up2, kDim, m_ffn, hid, xs);
-        enqueue_head(hid, T, true);
+        if (!nh_now) enqueue_head(hid, T, true);
     }
     void launch(int key, int T) {
         static const bool use = env_int("NC_GRAPH", 1) != 0;
-        // key: T, + 100 for the MTP block, + 1000 when a row sees more than kTopAtt keys (the indexer runs)
-        auto enq = [&] { lng = key >= 1000; if (key % 1000 >= 100) enqueue_mtp(T); else enqueue_trunk(T); lng = false; };
+        // key: T, + 100 for the MTP block, + 1000 when a row sees more than kTopAtt keys (the indexer runs), + 10000 without heads
+        auto enq = [&] {
+            const int k = key % 10000;
+            nh_now = key >= 10000; lng = k >= 1000;
+            if (k % 1000 >= 100) enqueue_mtp(T); else enqueue_trunk(T);
+            lng = false; nh_now = false;
+        };
         if (!use) { enq(); cudaStreamQuery(st); return; }
         auto& g = graphs[key];
         if (!g) {
@@ -644,7 +650,7 @@ struct Engine {
             for (float& v : score) v *= dyn_decay;
         }
         if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
-        launch(T + (pos + T > kTopAtt ? 1000 : 0), T);
+        launch(T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
         for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
         if (dyn_up && slots) {
             const auto f0 = Clock::now();
@@ -660,7 +666,7 @@ struct Engine {
     void mtp_step(const int* tok_next, int T) {
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq;
         put_emb(tok_next, T);
-        launch(100 + T + (pos + T > kTopAtt ? 1000 : 0), T);
+        launch(100 + T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
     }
@@ -698,7 +704,9 @@ int main(int argc, char** argv) {
     int nx = 0;
     for (size_t i = 0; i < tok.size();) {
         const int T = (int) std::min<size_t>((size_t) win, tok.size() - i);
+        E.nohead = !df && !mf && i + (size_t) T < tok.size() && !env_int("NC_PROMPT_HEAD", 0);
         E.step(tok.data() + i, T);
+        E.nohead = false;
         if (df) { CK(cudaMemcpy(E.hlogits, E.logits, (size_t) T * 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, (size_t) T * 262144, df); }
         nx = E.best_of(T - 1);
         if (mf) {

@@ -159,6 +159,7 @@ int serve(Engine& E, int win) {
         for (size_t i = (size_t) keep; i < ids.size();) {
             const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
             const bool last = i + (size_t) T == ids.size();
+            E.nohead = !last;   // only the last window's logits are read
             E.step(ids.data() + i, T);
             if (last) nx = pick(E, T - 1, sp, rng);
             if (use_mtp) {
@@ -168,6 +169,7 @@ int serve(Engine& E, int win) {
                 E.mtp_step(nt, T);
                 if (last) d = E.best_of(T - 1);
             }
+            E.nohead = false;
             E.pos += T;
             i += (size_t) T;
         }
