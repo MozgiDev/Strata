@@ -137,7 +137,7 @@ struct Engine {
     uint8_t* pool = nullptr;
     // the keys of the MQA layers (nc_kernels.cuh, c_kvs): kv_elastic puts them at the top of the expert pool, where they
     // take slots only as the conversation grows (kv_taken slots, given back when a new conversation starts)
-    bool kv_elastic = true; __half* kv = nullptr; long long kv_tok = 0; int kv_taken = 0;
+    bool kv_elastic = true, kv8 = false; __half* kv = nullptr; long long kv_tok = 0; int kv_taken = 0;
     std::vector<int> owner, free_sl;        // owner[slot]: the expert in it (-1: none); free_sl: slots with no expert
     HostOut* HO; HostIn* HI;
     HostPred* HP = nullptr; float* rt2 = nullptr; int pred = 0, pf_n = 0; double t_pf = 0; std::vector<int> moe_block;   // NC_PRED
@@ -294,28 +294,37 @@ struct Engine {
                 fprintf(stderr, "PCIe lane: %d experts per layer, %zu pieces\n", zc_n, zt_host.size());
             }
         }
-        kv_tok = (long long) n_att * 640;
+        // kv_tok: bytes per position for all the MQA layers (kv_row each)
+        kv8 = env_int("NC_KV8", 1) != 0;
+        const long long kv_row = kv8 ? kKv8Row : 1280;
+        kv_tok = (long long) n_att * kv_row;
         kv_elastic = env_int("NC_KV_ELASTIC", 1) != 0;
-        if (!kv_elastic) kv = dev<__half>((size_t) ctx * kv_tok);
+        if (!kv_elastic) kv = (__half*) dev<uint8_t>((size_t) ctx * kv_tok);
         place();
         if (kv_elastic) {
             // position 0 at the top of the pool, the next ones below it
-            const int keep = env_int("NC_KV_KEEP_SLOTS", 400);
-            const long long most = (long long) std::max(0, slots - keep) * (long long) kRec / (kv_tok * 2);
+            const int keep = env_int("NC_KV_KEEP_SLOTS", 64);
+            const long long most = (long long) std::max(0, slots - keep) * (long long) kRec / kv_tok;
             if (ctx > most) { fprintf(stderr, "context %d is more than the expert pool can hold beside %d experts: %lld\n", ctx, keep, most); ctx = (int) most; }
-            kv = (__half*) (pool + (size_t) slots * kRec) - kv_tok;
+            kv = (__half*) (pool + (size_t) slots * kRec - kv_tok);
         }
-        const long long stride = kv_elastic ? -kv_tok : kv_tok;
+        // c_kvs counts halves (16 bits) or bytes (NC_KV8)
+        const long long stride = (kv_elastic ? -kv_tok : kv_tok) / (kv8 ? 1 : 2);
+        const int k8 = kv8 ? 1 : 0;
         CK(cudaMemcpyToSymbol(c_kvs, &stride, sizeof stride));
-        for (auto& l : L) if (l.mix == '*') { l.K = kv + (size_t) l.ai * 640; l.V = l.K + 256; l.IK = l.K + 512; }
-        fprintf(stderr, "keys: %lld bytes per token (%d MQA layers), %s, context %d\n", kv_tok * 2, n_att,
+        CK(cudaMemcpyToSymbol(c_kv8, &k8, sizeof k8));
+        for (auto& l : L) if (l.mix == '*') {
+            uint8_t* b = (uint8_t*) kv + (size_t) l.ai * kv_row;
+            l.K = (__half*) b; l.V = (__half*) (b + (kv8 ? 256 : 512)); l.IK = (__half*) (b + (kv8 ? 512 : 1024));
+        }
+        fprintf(stderr, "keys: %lld bytes per token (%d MQA layers, %s), %s, context %d\n", kv_tok, n_att, kv8 ? "8 bits" : "16 bits",
                 kv_elastic ? "taken from the expert pool as the conversation grows" : "allocated for the whole context", ctx);
     }
-    /// The keys of positions [0, n) need ceil(n * kv_tok * 2 / kRec) slots at the top of the pool: grow (their experts
+    /// The keys of positions [0, n) need ceil(n * kv_tok / kRec) slots at the top of the pool: grow (their experts
     /// leave the card) or, with trim, shrink (the slots come back empty and the cache fills them).
     bool kv_fit(long long n, bool trim = false) {
         if (!kv_elastic) return false;
-        const int need = (int) ((n * kv_tok * 2 + (long long) kRec - 1) / (long long) kRec);
+        const int need = (int) ((n * kv_tok + (long long) kRec - 1) / (long long) kRec);
         if (need > slots) die("the keys do not fit the expert pool");
         if (need > kv_taken) {
             for (int s = slots - need; s < slots - kv_taken; ++s) {
@@ -442,7 +451,7 @@ struct Engine {
             for (int t0 = 0; t0 < T; t0 += kHeadRows) {   // the scores and partial sums: kHeadRows rows at a time
                 const int n = std::min(kHeadRows, T - t0);
                 if (lng) {
-                    static const bool it16 = env_int("NC_IDX16", 1) != 0;
+                    static const bool it16 = env_int("NC_IDX16", 1) != 0 || kv8;   // the old kernel reads 16-bit keys only
                     if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
                     else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
                     else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
@@ -868,14 +877,14 @@ int main(int argc, char** argv) {
     }
     if (df) fclose(df);
     if (mf) fclose(mf);
-    if (getenv("NC_DBG_IDX") && E.pos > kTopAtt) {
+    if (getenv("NC_DBG_IDX") && E.pos > kTopAtt && !E.kv8) {
         // the last window's first row, for the last MQA layer of the trunk: inputs, scores and choice of the indexer
         const int T = (int) ((tok.size() - 1) % (size_t) win) + 1, p0 = E.pos - T, nk = p0 + 1;
         int lm = -1; for (int b = 0; b < 40; ++b) if (E.L[(size_t) b].mix == '*') lm = b;
         std::vector<float> iq(512), sc((size_t) nk), mq(kMqaRows); std::vector<int> sl(kTopAtt); std::vector<__half> ik((size_t) nk * 128);
         CK(cudaMemcpy(iq.data(), E.iqv, 512 * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(sc.data(), E.isc, (size_t) nk * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(mq.data(), E.mq, kMqaRows * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(sl.data(), E.sel, kTopAtt * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy2D(ik.data(), 256, E.L[(size_t) lm].IK - (E.kv_elastic ? (size_t) (nk - 1) * E.kv_tok : 0), (size_t) E.kv_tok * 2, 256, (size_t) nk, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy2D(ik.data(), 256, E.L[(size_t) lm].IK - (E.kv_elastic ? (size_t) (nk - 1) * E.kv_tok / 2 : 0), (size_t) E.kv_tok, 256, (size_t) nk, cudaMemcpyDeviceToHost));
         if (E.kv_elastic) for (int i = 0; i < nk / 2; ++i) std::swap_ranges(ik.begin() + (size_t) i * 128, ik.begin() + (size_t) i * 128 + 128, ik.begin() + (size_t) (nk - 1 - i) * 128);
         FILE* f = fopen("idx.bin", "wb"); fwrite(&nk, 4, 1, f); fwrite(iq.data(), 4, 512, f); fwrite(mq.data() + 4736, 4, 4, f);
         fwrite(ik.data(), 2, ik.size(), f); fwrite(sc.data(), 4, sc.size(), f); fwrite(sl.data(), 4, sl.size(), f); fclose(f);
