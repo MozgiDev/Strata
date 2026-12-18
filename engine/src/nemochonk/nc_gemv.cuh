@@ -72,6 +72,7 @@ constexpr int kGvThreads = 256;
 template <int B, int T, int ACT, bool SH>
 __global__ void k_gemv(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
     extern __shared__ float4 sx[];
+    x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;   // chunks of T rows of a longer window
     const int tid = threadIdx.x, g = blockIdx.x * (kGvThreads / 32) + (tid >> 5), row = g * 32 + (tid & 31);
     const int n = nsb * 64;
     if (SH) {
@@ -95,6 +96,7 @@ __global__ void k_gemv(const uint32_t* __restrict__ W, const float* __restrict__
 template <int B, int T, int ACT, bool SH, int KS>
 __global__ void __launch_bounds__(kGvThreads) k_gemv2(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
     extern __shared__ float4 sx[];
+    x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
     const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS, n = nsb * 64;
     if (SH) {
@@ -136,6 +138,7 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2(const uint32_t* __restrict
 template <int B, int T, int ACT, int KS>
 __global__ void __launch_bounds__(kGvThreads) k_gemv3(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
     extern __shared__ float4 sx[];
+    x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
     constexpr int CW = 12288 / T / 64;   // superblocks per chunk
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
     const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS;
@@ -177,61 +180,65 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv3(const uint32_t* __restrict
         for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
 }
 template <int B, int T, int ACT>
-inline void gemv3_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, cudaStream_t st) {
+inline void gemv3_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
     int ks = 1;
     while (ks < 8 && groups * ks < 1536) ks *= 2;
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
     const size_t sh = (size_t) 12288 * 4;
     switch (ks) {
-        case 1: k_gemv3<B, T, ACT, 1><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        case 2: k_gemv3<B, T, ACT, 2><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        case 4: k_gemv3<B, T, ACT, 4><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        default: k_gemv3<B, T, ACT, 8><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 1: k_gemv3<B, T, ACT, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 2: k_gemv3<B, T, ACT, 2><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 4: k_gemv3<B, T, ACT, 4><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        default: k_gemv3<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
     }
 }
 template <int B, int T, int ACT, bool SH>
-inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, cudaStream_t st) {
+inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
     int ks = 1;
     while (ks < 8 && groups * ks < 1536) ks *= 2;
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = SH ? std::max((size_t) T * cols * 4, red) : (ks > 1 ? red : 0);
     switch (ks) {
-        case 1: k_gemv2<B, T, ACT, SH, 1><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        case 2: k_gemv2<B, T, ACT, SH, 2><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        case 4: k_gemv2<B, T, ACT, SH, 4><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        default: k_gemv2<B, T, ACT, SH, 8><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 1: k_gemv2<B, T, ACT, SH, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 2: k_gemv2<B, T, ACT, SH, 2><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 4: k_gemv2<B, T, ACT, SH, 4><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        default: k_gemv2<B, T, ACT, SH, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
     }
 }
 template <int B, int T, int ACT>
-inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, cudaStream_t st) {
+inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     static const int v = getenv("NC_GV1") ? 1 : 2;
     if (v == 2) {
         static const bool v3 = !getenv("NC_GV3_OFF");
-        if (T * cols <= 12288) gemv2_launch<B, T, ACT, true>(W, x, ldx, y, ldy, rows, cols, st);
-        else if (v3) gemv3_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, st);
-        else gemv2_launch<B, T, ACT, false>(W, x, ldx, y, ldy, rows, cols, st);
+        if (T * cols <= 12288) gemv2_launch<B, T, ACT, true>(W, x, ldx, y, ldy, rows, cols, nc, st);
+        else if (v3) gemv3_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st);
+        else gemv2_launch<B, T, ACT, false>(W, x, ldx, y, ldy, rows, cols, nc, st);
         return;
     }
     const int blocks = (rows + kGvThreads - 1) / kGvThreads;
-    if (T * cols <= 9216) k_gemv<B, T, ACT, true><<<blocks, kGvThreads, (size_t) T * cols * 4, st>>>(W, x, ldx, y, ldy, rows, cols / 64);
-    else k_gemv<B, T, ACT, false><<<blocks, kGvThreads, 0, st>>>(W, x, ldx, y, ldy, rows, cols / 64);
+    if (T * cols <= 9216) k_gemv<B, T, ACT, true><<<dim3(blocks, nc), kGvThreads, (size_t) T * cols * 4, st>>>(W, x, ldx, y, ldy, rows, cols / 64);
+    else k_gemv<B, T, ACT, false><<<dim3(blocks, nc), kGvThreads, 0, st>>>(W, x, ldx, y, ldy, rows, cols / 64);
 }
 template <int B, int ACT>
-inline void gemv_t(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
+inline void gemv_t(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, int nc, cudaStream_t st) {
     switch (T) {
-        case 1: gemv_launch<B, 1, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
-        case 2: gemv_launch<B, 2, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
-        case 3: gemv_launch<B, 3, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
-        case 4: gemv_launch<B, 4, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
+        case 1: gemv_launch<B, 1, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); break;
+        case 2: gemv_launch<B, 2, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); break;
+        case 3: gemv_launch<B, 3, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); break;
+        case 4: gemv_launch<B, 4, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); break;
         // larger windows (prompts): rounded up; the extra rows read and write the buffers' spare rows (kMaxT rows each)
-        case 5: case 6: case 7: case 8: gemv_launch<B, 8, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
-        default: gemv_launch<B, 16, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
+        case 5: case 6: case 7: case 8: gemv_launch<B, 8, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); break;
+        default: gemv_launch<B, 16, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); break;
     }
 }
 inline void gemv(int B, int act, const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
-#define NC_CASE(b) case b: act ? gemv_t<b, 1>(W, x, ldx, y, ldy, rows, cols, T, st) : gemv_t<b, 0>(W, x, ldx, y, ldy, rows, cols, T, st); break;
+    // windows past 16 rows (long prompts): one launch, chunks of 16 rows on the grid's y (the weights read once per chunk;
+    // the last chunk's extra rows use the buffers' spare rows)
+    int nc = 1;   // (chunks of 32 rows spill registers: 2x slower)
+    if (T > 16) { nc = (T + 15) / 16; T = 16; }
+#define NC_CASE(b) case b: act ? gemv_t<b, 1>(W, x, ldx, y, ldy, rows, cols, T, nc, st) : gemv_t<b, 0>(W, x, ldx, y, ldy, rows, cols, T, nc, st); break;
     switch (B) { NC_CASE(4) NC_CASE(5) NC_CASE(6) NC_CASE(8) default: NC_CASE(16) }
 #undef NC_CASE
 }

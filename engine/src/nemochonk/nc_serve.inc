@@ -51,11 +51,12 @@ struct Lines {
 /// The token for row t: the best one at temperature 0, else a draw among the candidates the card listed.
 int pick(Engine& E, int t, const Sampling& sp, std::mt19937_64& rng) {
     if (sp.temp <= 0.f) return E.best_of(t);
-    const int n = std::min(E.HC->n[t], kCand);
+    const int r = t - E.head_off;
+    const int n = std::min(E.HC->n[r], kCand);
     if (n <= 1) return E.best_of(t);
     std::vector<std::pair<float, int>> c((size_t) n);
     float mx = -INFINITY;
-    for (int i = 0; i < n; ++i) { c[(size_t) i] = {E.HC->lg[t][i], E.HC->id[t][i]}; mx = std::max(mx, c[(size_t) i].first); }
+    for (int i = 0; i < n; ++i) { c[(size_t) i] = {E.HC->lg[r][i], E.HC->id[r][i]}; mx = std::max(mx, c[(size_t) i].first); }
     for (auto& x : c) x.first = std::exp((x.first - mx) / sp.temp);
     std::sort(c.begin(), c.end(), [](auto& a, auto& b) { return a.first > b.first; });
     size_t keep = c.size();
@@ -160,7 +161,9 @@ int serve(Engine& E, int win) {
             const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
             const bool last = i + (size_t) T == ids.size();
             E.nohead = !last;   // only the last window's logits are read
+            E.commit = true;    // prompt tokens: the GDP states are stored after the window
             E.step(ids.data() + i, T);
+            E.commit = false;
             if (last) nx = pick(E, T - 1, sp, rng);
             if (use_mtp) {
                 // the MTP block over the prompt too: its attention needs those keys

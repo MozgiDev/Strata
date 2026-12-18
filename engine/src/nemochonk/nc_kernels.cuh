@@ -7,7 +7,7 @@ namespace nemochonk {
 constexpr int kDim = 3072, kHeads = 24, kKd = 128, kVd = 64, kHh = 3;
 constexpr int kRaw = 18528, kRawGate = 16896, kRawA = 18432, kRawB = 18456;   // q | k | v | gate | alpha | beta
 constexpr int kQkv = 712;                       // per head: q 128 | k 3x128 | v 3x64 | decay | beta x3 | pad
-constexpr int kRing = 32;                       // positions kept for the conv's history and the commit
+constexpr int kRing = 16;                       // positions kept for the conv's history and the commit
 constexpr int kMqaRows = 4096 + 256 + 256 + 128 + 32;   // q | k | v | indexer k | indexer weights (4, padded)
 constexpr int kEnt = kTopK * kMaxT;
 constexpr float kEps = 1e-5f;
@@ -17,7 +17,9 @@ struct Ctl {
     int pos, spos;      // first position of the window; first position not yet in the recurrent states
     uint32_t seq;
     float lthr;         // sampling: a candidate's logit is at least the best one's + lthr (temperature * ln min_p)
+    int commit;         // the window's tokens are final (a prompt): the GDP states are stored after its last token
 };
+constexpr int kHeadRows = 16;   // rows with logits (a larger window gets the head on its last row only)
 
 /// What a MoE layer tells the host (mapped memory, written by the GPU), and the host's answer.
 struct HostOut {
@@ -156,22 +158,33 @@ __global__ void k_rms(const float* __restrict__ x, int ldx, const float* __restr
 }
 
 // ---- Gated DeltaProduct ------------------------------------------------------------------------------------------
-/// Copies the window's raw rows into the ring (a window may wrap around it).
-__global__ void k_ring(const float* __restrict__ lin, const Ctl* C, float* __restrict__ ring) {
-    const int t = blockIdx.x / 19, b = blockIdx.x % 19;     // 19 blocks of 1024 cover the 18528 columns
-    float* r = ring + (size_t) ((C->pos + t) & (kRing - 1)) * kRaw;
-    for (int i = b * 1024 + threadIdx.x; i < min(kRaw, (b + 1) * 1024); i += 256) r[i] = lin[(size_t) t * kRaw + i];
+/// After the scan: the window's last (up to 16) raw and qkv rows go to the rings, for the next windows' conv history and
+/// for re-scanning positions that were not committed.  Grid: rows x 36 blocks (19 x 1024 raw, 17 x 1024 qkv columns).
+constexpr int kQkvRow = kHeads * kQkv;   // 17088
+__global__ void k_ring2(const float* __restrict__ lin, const float* __restrict__ qlin, const Ctl* C, int r0,
+                        float* __restrict__ ring, float* __restrict__ qring) {
+    const int t = r0 + blockIdx.x / 36, b = blockIdx.x % 36, p = (C->pos + t) & (kRing - 1);
+    if (b < 19) {
+        float* r = ring + (size_t) p * kRaw;
+        for (int i = b * 1024 + threadIdx.x; i < min(kRaw, (b + 1) * 1024); i += 256) r[i] = lin[(size_t) t * kRaw + i];
+    } else {
+        float* r = qring + (size_t) p * kQkvRow;
+        for (int i = (b - 19) * 1024 + threadIdx.x; i < min(kQkvRow, (b - 18) * 1024); i += 256) r[i] = qlin[(size_t) t * kQkvRow + i];
+    }
 }
 /// The causal convolutions, SiLU, the L2 norms of q and k, the decay and the betas of one (token, head).
-__global__ void k_conv(const float* __restrict__ raw, const float4* __restrict__ cw, const float* __restrict__ Alog,
-                       const float* __restrict__ dtb, const Ctl* C, float* __restrict__ qkv) {
+__global__ void k_conv(const float* __restrict__ raw, const float* __restrict__ lin, const float4* __restrict__ cw, const float* __restrict__ Alog,
+                       const float* __restrict__ dtb, const Ctl* C, float* __restrict__ qlin) {
     const int pos = C->pos;
     __shared__ float s[4][4];
     const int h = blockIdx.x % kHeads, p = pos + blockIdx.x / kHeads, i = threadIdx.x;
     const float* r[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) r[j] = raw + (size_t) ((p - 3 + j) & (kRing - 1)) * kRaw;
-    float* o = qkv + (size_t) (p & (kRing - 1)) * kHeads * kQkv + h * kQkv;
+    for (int j = 0; j < 4; ++j) {
+        const int q = p - 3 + j;   // the window's rows from the linear buffer, the history from the ring
+        r[j] = q >= pos ? lin + (size_t) (q - pos) * kRaw : raw + (size_t) (q & (kRing - 1)) * kRaw;
+    }
+    float* o = qlin + (size_t) (p - pos) * kQkvRow + h * kQkv;
     const auto cv = [&](int c) {
         const float4 w = cw[c];
         return silu(r[0][c] * w.x + r[1][c] * w.y + r[2][c] * w.z + r[3][c] * w.w);
@@ -207,7 +220,7 @@ __device__ __forceinline__ void st_mul(const float (&S)[8][4], const float (&k)[
 }
 /// Advances one head's state over the committed positions [spos, pos), stores it, then runs the window's T tokens
 /// without storing them: a rejected draft leaves no trace.  y = the gated, normed output.
-__global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, const float* __restrict__ raw,
+__global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, const float* __restrict__ qlin, const float* __restrict__ lin,
                        const float* __restrict__ onorm, const Ctl* C, int T, float* __restrict__ y) {
     const int spos = C->spos, pos = C->pos;
     __shared__ float o[kVd];
@@ -220,7 +233,7 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
         for (int b = 0; b < 4; ++b) S[a][b] = Sh[(w * 8 + a) * kKd + l + 32 * b];
     const int end = pos + T;
     for (int q = spos; q < end; ++q) {
-        const float* e = qkv + (size_t) (q & (kRing - 1)) * kHeads * kQkv + h * kQkv;
+        const float* e = (q >= pos ? qlin + (size_t) (q - pos) * kQkvRow : qkv + (size_t) (q & (kRing - 1)) * kQkvRow) + h * kQkv;
         const float dec = e[704];
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
@@ -240,7 +253,7 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
                 for (int b = 0; b < 4; ++b) S[a][b] = fmaf(d, k[b], S[a][b]);
             }
         }
-        if (q == pos - 1)
+        if (q == pos - 1 || (q == end - 1 && C->commit))
 #pragma unroll
             for (int a = 0; a < 8; ++a)
 #pragma unroll
@@ -250,7 +263,7 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
         for (int b = 0; b < 4; ++b) k[b] = e[l + 32 * b];
         st_mul(S, k, p);
         if (l < 8) {
-            const float g = raw[(size_t) (q & (kRing - 1)) * kRaw + kRawGate + h * kVd + w * 8 + l];
+            const float g = lin[(size_t) (q - pos) * kRaw + kRawGate + h * kVd + w * 8 + l];
             o[w * 8 + l] = p[l] * 0.08838834764831845f * silu(g);
         }
         __syncthreads();
@@ -310,8 +323,8 @@ __global__ void k_ln(const float* __restrict__ x, const float* __restrict__ w, c
 /// score[t][n] = sum over the 4 heads of w_h relu(iq_h . IK[n]), n < pos + t + 1.  64 blocks per row, one key per thread.
 constexpr int kIdxBlocks = 64;
 __global__ void __launch_bounds__(256) k_iscore(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
-                                                const Ctl* C, float* __restrict__ sc, int ctx) {
-    const int t = blockIdx.x / kIdxBlocks, b = blockIdx.x % kIdxBlocks, nk = C->pos + t + 1;
+                                                const Ctl* C, float* __restrict__ sc, int ctx, int t0 = 0) {
+    const int t = blockIdx.x / kIdxBlocks, b = blockIdx.x % kIdxBlocks, nk = C->pos + t0 + t + 1;
     if (nk <= kTopAtt) return;
     __shared__ float q[512], w[4];
     for (int i = threadIdx.x; i < 512; i += 256) q[i] = iq[t * 512 + i];
@@ -335,8 +348,8 @@ __global__ void __launch_bounds__(256) k_iscore(const float* __restrict__ iq, co
 /// The kTopAtt best keys of each row, exactly: a radix select over the order-preserving bits (12 + 12 + 8), then one
 /// pass that takes everything above the threshold and as many ties as are needed.  One block of 1024 threads per row.
 __device__ __forceinline__ uint32_t ord_key(float f) { const uint32_t u = __float_as_uint(f); return u & 0x80000000u ? ~u : u | 0x80000000u; }
-__global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, const Ctl* C, int ctx, int* __restrict__ sels) {
-    const int t = blockIdx.x, nk = C->pos + t + 1, id = threadIdx.x;
+__global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, const Ctl* C, int ctx, int* __restrict__ sels, int t0 = 0) {
+    const int t = blockIdx.x, nk = C->pos + t0 + t + 1, id = threadIdx.x;
     if (nk <= kTopAtt) return;
     const float* s = sc + (size_t) t * ctx;
     int* sel = sels + (size_t) t * kTopAtt;
@@ -432,9 +445,9 @@ __global__ void k_att1(const float* __restrict__ qr, int ldr, const __half* __re
 /// Version 2 of the chunk kernel: the chunk's 32 keys go to shared memory (rows of 129 words: no bank conflicts); lane =
 /// key for the scores and the softmax of each warp's two heads, then thread = dimension for the values.  256 threads.
 __global__ void __launch_bounds__(256) k_att1v(const float* __restrict__ qr, int ldr, const __half* __restrict__ K, const __half* __restrict__ V,
-                                               const int* __restrict__ sels, const Ctl* C, float* __restrict__ parts) {
+                                               const int* __restrict__ sels, const Ctl* C, float* __restrict__ parts, int t0 = 0) {
     const int id = threadIdx.x, w = id >> 5, l = id & 31, c = blockIdx.x % kAttBlocks, t = blockIdx.x / kAttBlocks;
-    const int nk = C->pos + t + 1, n = min(nk, kTopAtt);
+    const int nk = C->pos + t0 + t + 1, n = min(nk, kTopAtt);
     const int* sel = nk > kTopAtt ? sels + (size_t) t * kTopAtt : nullptr;
     const int n0 = c * kAttChunk, cnt = min(n - n0, kAttChunk);
     if (cnt <= 0) return;
@@ -488,9 +501,9 @@ __global__ void __launch_bounds__(256) k_att1v(const float* __restrict__ qr, int
     for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = v[h];
 }
 /// Joins the chunks: o[16 * 256].  One block per head, 256 threads.
-__global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os) {
+__global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os, int t0 = 0) {
     const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;
-    const int nc = (min(C->pos + t + 1, kTopAtt) + kAttChunk - 1) / kAttChunk;
+    const int nc = (min(C->pos + t0 + t + 1, kTopAtt) + kAttChunk - 1) / kAttChunk;
     const float* part = parts + (size_t) t * kAttBlocks * kAttPart;
     float* o = os + (size_t) t * 4096;
     float m = -INFINITY;
@@ -699,14 +712,15 @@ __global__ void k_exp2(const uint8_t* __restrict__ pool, const int* __restrict__
     atomicAdd(acc + (size_t) (e / kTopK) * kLat + row, y * kDown * ent_w[e]);
 }
 /// Shared experts across the window's tokens: one block group per distinct expert (the first entry that names it), its
-/// weights read and decoded once for the n <= 4 tokens that chose it.  x: [4][ldx], y[j] for token j of the list.
+/// weights read and decoded once for the n <= kGrp tokens that chose it.  x: [kGrp][ldx], y[j] for token j of the list.
+constexpr int kGrp = 8;
 template <int N>
 __device__ __forceinline__ void exp_rowsN(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const float* x, int ldx,
-                                          float (&y)[4]) {
+                                          float (&y)[kGrp]) {
     const uint32_t* c = (const uint32_t*) (codes + (size_t) (row >> 4) * CB * 256) + (row & 15) + b0 * 64;
     const uint8_t* s = sc + (size_t) (row >> 4) * CB * 16 + (row & 15) + b0 * 16;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) y[j] = 0.f;
+    for (int j = 0; j < kGrp; ++j) y[j] = 0.f;
     for (int b = b0; b < b1; ++b, c += 64, s += 16) {
         float a[N];
 #pragma unroll
@@ -729,33 +743,60 @@ __device__ __forceinline__ void exp_rowsN(const uint8_t* codes, const uint8_t* s
     }
 }
 __device__ __forceinline__ void exp_rows(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const float* x, int ldx, int n,
-                                         float (&y)[4]) {
+                                         float (&y)[kGrp]) {
     switch (n) {
         case 1: exp_rowsN<1>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
         case 2: exp_rowsN<2>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
         case 3: exp_rowsN<3>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
-        default: exp_rowsN<4>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+        case 4: exp_rowsN<4>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+        case 5: case 6: exp_rowsN<6>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+        default: exp_rowsN<8>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
     }
 }
-/// The entries that share entry e's slot, if e starts a group of up to 4 of them (the 1st, 5th, ... to name the slot);
-/// 0 otherwise.  ne = T * kTopK.
-__device__ __forceinline__ int exp_group(const int* __restrict__ ent_slot, int e, int ne, int (&ents)[4]) {
+/// The entries that share entry e's slot, if e starts a group of up to kGrp of them (the 1st, 9th, ... to name the
+/// slot); 0 otherwise.  ne = T * kTopK.
+/// Long windows: the groups of up to kGrp entries per VRAM slot, computed once per layer (one block of 1024 threads):
+/// grp_n[e] = the group's size if e leads it, else 0; grp_e[e][j] its entries.  The exp kernels then skip the scan.
+__global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slot, int ne, int* __restrict__ grp_n, int* __restrict__ grp_e) {
+    __shared__ int sl[kEnt];
+    for (int i = threadIdx.x; i < ne; i += 1024) sl[i] = ent_slot[i];
+    __syncthreads();
+    for (int e = threadIdx.x; e < ne; e += 1024) {
+        const int s = sl[e];
+        int n = 0;
+        if (s >= 0) {
+            int before = 0;
+            for (int i = 0; i < e; ++i) before += sl[i] == s;
+            if (before % kGrp == 0)
+                for (int i = e; i < ne && n < kGrp; ++i) if (sl[i] == s) grp_e[e * kGrp + n++] = i;
+        }
+        grp_n[e] = n;
+    }
+}
+template <int G>
+__device__ __forceinline__ int exp_group(const int* __restrict__ ent_slot, int e, int ne, int (&ents)[kGrp], const int* grp_n = nullptr, const int* grp_e = nullptr) {
+    if (grp_n) {
+        const int n = grp_n[e];
+        for (int j = 0; j < n; ++j) ents[j] = grp_e[e * kGrp + j];
+        return n;
+    }
     const int sl = ent_slot[e];
     if (sl < 0) return 0;
     int before = 0;
     for (int i = 0; i < e; ++i) before += ent_slot[i] == sl;
-    if (before & 3) return 0;
+    if (before % G) return 0;
     int n = 0;
-    for (int i = e; i < ne && n < 4; ++i) if (ent_slot[i] == sl) ents[n++] = i;
+    for (int i = e; i < ne && n < G; ++i) if (ent_slot[i] == sl) ents[n++] = i;
     return n;
 }
+template <int G>
 __global__ void k_exp1m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h,
-                        const uint8_t* const* zt = nullptr, int lb = 0) {
+                        const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr) {
     const int e = blockIdx.x / 16, ne = gridDim.x / 16;
-    int ents[4];
-    const int n = exp_group(ent_slot, e, ne, ents);
+    int ents[kGrp];
+    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
     if (!n) return;
-    __shared__ float4 x4[4 * kLat / 4];
+    __shared__ float4 x4[G * kLat / 4];
     float* x = (float*) x4;
     for (int j = 0; j < n; ++j) {
         const float* r = rt + (size_t) (ents[j] / kTopK) * 1280 + 512;
@@ -764,18 +805,20 @@ __global__ void k_exp1m(const uint8_t* __restrict__ pool, const int* __restrict_
     __syncthreads();
     const int row = (blockIdx.x % 16) * 256 + threadIdx.x;
     const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]);
-    float y[4];
+    float y[kGrp];
     exp_rows(p, p + kW1Codes, 24, row, 0, 24, x, kLat, n, y);
     for (int j = 0; j < n; ++j) h[(size_t) ents[j] * kHid + row] = crelu2(y[j] * kDown);
 }
+template <int G>
 __global__ void k_exp2m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
-                        const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0) {
+                        const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0,
+                        const int* grp_n = nullptr, const int* grp_e = nullptr) {
     const int per = 3 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
-    int ents[4];
-    const int n = exp_group(ent_slot, e, ne, ents);
+    int ents[kGrp];
+    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
     if (!n) return;
     constexpr int m = kHid / kE2Parts, nb = m / 32;
-    __shared__ float4 x4[4 * m / 4];
+    __shared__ float4 x4[G * m / 4];
     float* x = (float*) x4;
     const int part = z / 3, row = (z % 3) * 256 + threadIdx.x;
     for (int j = 0; j < n; ++j) {
@@ -784,7 +827,7 @@ __global__ void k_exp2m(const uint8_t* __restrict__ pool, const int* __restrict_
     }
     __syncthreads();
     const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]) + kRec / 2;
-    float y[4];
+    float y[kGrp];
     exp_rows(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, x - part * nb * 32, m, n, y);
     for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * kDown * ent_w[ents[j]]);
 }
@@ -884,10 +927,9 @@ __global__ void k_moe_fin(const float* __restrict__ acc, const HostIn* I, const 
 /// (at most kCand per row; the count may pass kCand, the host then keeps the first kCand).
 constexpr int kCand = 8192;
 struct HostCand {
-    int n[16];
-    static_assert(kMaxT <= 16, "HostCand keeps 16 counts");
-    int id[kMaxT][kCand];
-    float lg[kMaxT][kCand];
+    int n[kHeadRows];
+    int id[kHeadRows][kCand];
+    float lg[kHeadRows][kCand];
 };
 __global__ void k_cand(const float* __restrict__ y, int ldy, int V, const unsigned long long* __restrict__ best, const Ctl* C, int* __restrict__ cnt,
                        HostCand* H) {

@@ -148,7 +148,6 @@ struct CpuPool::Impl {
     std::vector<Worker> w;
     std::unique_ptr<Slot[]> slot;
     std::unique_ptr<Act1[]> a1;
-    static constexpr int kMaxJobs = kTopK * kMaxT;
     const CpuJob* jobs = nullptr;
     int n = 0, T = 0, total = 0;
     static constexpr int kPfBytes = 65536, kPfChunks = (int) (kRec / kPfBytes);
@@ -166,30 +165,41 @@ struct CpuPool::Impl {
 
     Impl() : slot(new Slot[kMaxJobs]), a1(new Act1[kMaxT]) {}
 
-    template <int NT> void up(int j, int c) {
+    /// tokens t0 .. t0 + NT - 1 of job j on the rows of task c (the rows stay in the caches from one group of tokens to the next)
+    template <int NT> void up_n(const CpuJob& J, Slot& S, int t0, int c) {
+        const Act1* a[NT];
+        for (int t = 0; t < NT; ++t) a[t] = &a1[J.tok[t0 + t]];
+        rows<NT, kLat / 32>(J.rec, J.rec + kW1Codes, a, c * kC1, (c + 1) * kC1,
+                            [&](int t, int g, __m512 y) { _mm512_store_ps(S.h[t0 + t] + 16 * g, crelu2(y)); });
+    }
+    void up(int j, int c) {
         const CpuJob& J = jobs[j];
         Slot& S = slot[j];
-        const Act1* a[NT];
-        for (int t = 0; t < NT; ++t) a[t] = &a1[J.tok[t]];
-        rows<NT, kLat / 32>(J.rec, J.rec + kW1Codes, a, c * kC1, (c + 1) * kC1,
-                            [&](int t, int g, __m512 y) { _mm512_store_ps(S.h[t] + 16 * g, crelu2(y)); });
+        for (int t0 = 0; t0 < J.nt; t0 += 4)
+            switch (std::min(4, J.nt - t0)) { case 1: up_n<1>(J, S, t0, c); break; case 2: up_n<2>(J, S, t0, c); break;
+                                              case 3: up_n<3>(J, S, t0, c); break; default: up_n<4>(J, S, t0, c); }
         if (S.left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            for (int t = 0; t < NT; ++t) quant<kHid>(S.h[t], S.a2[t]);
+            for (int t = 0; t < J.nt; ++t) quant<kHid>(S.h[t], S.a2[t]);
             S.ready.store(1, std::memory_order_release);
         }
     }
-    template <int NT> void down(int j, int c, Worker& W) {
+    template <int NT> void down_n(const CpuJob& J, Slot& S, int t0, int c, Worker& W) {
+        const Act2* a[NT];
+        __m512 wt[NT];
+        for (int t = 0; t < NT; ++t) a[t] = &S.a2[t0 + t], wt[t] = _mm512_set1_ps(J.w[t0 + t]);
+        const uint8_t* r = J.rec + kW1Codes + kW1Scales;
+        rows<NT, kHid / 32>(r, r + kW1Codes, a, c * kC2, (c + 1) * kC2, [&](int t, int g, __m512 y) {
+            float* o = W.out[J.tok[t0 + t]] + 16 * g;
+            _mm512_store_ps(o, _mm512_fmadd_ps(y, wt[t], _mm512_load_ps(o)));
+        });
+    }
+    void down(int j, int c, Worker& W) {
         const CpuJob& J = jobs[j];
         Slot& S = slot[j];
         while (!S.ready.load(std::memory_order_acquire)) _mm_pause();
-        const Act2* a[NT];
-        __m512 wt[NT];
-        for (int t = 0; t < NT; ++t) a[t] = &S.a2[t], wt[t] = _mm512_set1_ps(J.w[t]);
-        const uint8_t* r = J.rec + kW1Codes + kW1Scales;
-        rows<NT, kHid / 32>(r, r + kW1Codes, a, c * kC2, (c + 1) * kC2, [&](int t, int g, __m512 y) {
-            float* o = W.out[J.tok[t]] + 16 * g;
-            _mm512_store_ps(o, _mm512_fmadd_ps(y, wt[t], _mm512_load_ps(o)));
-        });
+        for (int t0 = 0; t0 < J.nt; t0 += 4)
+            switch (std::min(4, J.nt - t0)) { case 1: down_n<1>(J, S, t0, c, W); break; case 2: down_n<2>(J, S, t0, c, W); break;
+                                              case 3: down_n<3>(J, S, t0, c, W); break; default: down_n<4>(J, S, t0, c, W); }
     }
     void task(int i, Worker& W) {
         if (pf_mode) {
@@ -203,14 +213,10 @@ struct CpuPool::Impl {
             return;
         }
         if (i < n * kT1) {
-            const int j = i / kT1, c = i % kT1;
-            switch (jobs[j].nt) { case 1: up<1>(j, c); break; case 2: up<2>(j, c); break;
-                                  case 3: up<3>(j, c); break; default: up<4>(j, c); }
+            up(i / kT1, i % kT1);
         } else {
             i -= n * kT1;
-            const int j = i / kT2, c = i % kT2;
-            switch (jobs[j].nt) { case 1: down<1>(j, c, W); break; case 2: down<2>(j, c, W); break;
-                                  case 3: down<3>(j, c, W); break; default: down<4>(j, c, W); }
+            down(i / kT2, i % kT2, W);
         }
     }
     /// Claims tasks of batch `ep` until there are none left.  A late worker's claim fails on the epoch.

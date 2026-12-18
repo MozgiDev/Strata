@@ -30,7 +30,9 @@ int probe_gen(Engine& E, const std::string& file, int n, int win) {
         for (size_t i = 0; i < ids.size();) {
             const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
             E.nohead = i + (size_t) T < ids.size();
+            E.commit = true;
             E.step(ids.data() + i, T);
+            E.commit = false;
             E.nohead = false;
             E.pos += T; i += (size_t) T; lastT = T;
         }
@@ -63,11 +65,13 @@ int probe_follow(Engine& E, const std::string& file, int win) {
         int n = 0, same = 0;
         double slp = 0, sgap = 0;
         for (size_t i = 0; i < ids.size();) {
-            const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
+            const int T = (int) std::min<size_t>((size_t) std::min(win, kHeadRows), ids.size() - i);
             // rows i .. i+T-1 predict tokens i+1 .. i+T; the continuation starts at p.size()
             const bool need = i + (size_t) T >= p.size() && i + 1 < ids.size();
             E.nohead = !need;
+            E.commit = true;
             E.step(ids.data() + i, T);
+            E.commit = false;
             E.nohead = false;
             if (need) {
                 CK(cudaMemcpy(E.hlogits, E.logits, (size_t) T * 262144 * 4, cudaMemcpyDeviceToHost));

@@ -103,7 +103,7 @@ __global__ void k_mean3(const float* __restrict__ R, float* __restrict__ o) {
 __global__ void k_set(int16_t* tab, int i, int v) { tab[i] = (int16_t) v; }
 /// The step's control block from page-locked host memory, and the best tokens back: small kernels, not copies, because
 /// the copy engine may be busy with experts for tens of milliseconds and a copy would wait behind them.
-__global__ void k_ctl(const Ctl* h, Ctl* d) { if (threadIdx.x < 4) ((int*) d)[threadIdx.x] = ((const volatile int*) h)[threadIdx.x]; }
+__global__ void k_ctl(const Ctl* h, Ctl* d) { if (threadIdx.x < (int) (sizeof(Ctl) / 4)) ((int*) d)[threadIdx.x] = ((const volatile int*) h)[threadIdx.x]; }
 __global__ void k_zero64(unsigned long long* p, int n) { if (threadIdx.x < n) p[threadIdx.x] = 0ull; }
 __global__ void k_put64(const unsigned long long* d, unsigned long long* h, int n) {
     if (threadIdx.x < n) *(volatile unsigned long long*) (h + threadIdx.x) = d[threadIdx.x];
@@ -123,7 +123,9 @@ struct Engine {
     float *mtp_ne = nullptr, *mtp_nh = nullptr;
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
-    float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin;
+    float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin, *qlin;
+    int *grp_n = nullptr, *grp_e = nullptr;   // long windows: the card experts' token groups (k_groups)
+    bool commit = false; int head_off = 0;   // commit: the window is a prompt (Ctl::commit); head_off: a window past kHeadRows has its head on the last row only
     int *ent_exp = nullptr, zc_n = 0;
     float skip_thr = 0.f; int skip_max = 0; bool skip_renorm = false; int64_t n_skip = 0;   // NC_SKIP
     std::vector<const uint8_t*> zt_host; const uint8_t** zt = nullptr;   // NC_ZC: experts per layer the card reads over PCIe
@@ -227,7 +229,7 @@ struct Engine {
                 for (const char* q : {"q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"}) { const auto v = pk.f32(a + q); cw.insert(cw.end(), v.begin(), v.end()); }
                 l.conv = (float4*) dev<float>(cw.size(), false); CK(cudaMemcpy(l.conv, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice));
                 l.alog = vec(a + "decay.A_log"); l.dtb = vec(a + "decay.dt_bias"); l.onorm = vec(a + "o_norm.weight");
-                l.S = dev<float>((size_t) kHeads * kVd * kKd); l.raw = dev<float>((size_t) kRing * kRaw); l.qkv = dev<float>((size_t) kRing * kHeads * kQkv);
+                l.S = dev<float>((size_t) kHeads * kVd * kKd); l.raw = dev<float>((size_t) kRing * kRaw); l.qkv = dev<float>((size_t) kRing * kQkvRow);
             }
             l.out = mat({a + "wo.weight"}, l.mix == '*' ? Ba : Bg);
             if (l.ffn == 'E') {
@@ -257,17 +259,17 @@ struct Engine {
         const size_t T = kMaxT;
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
         mix = dev<float>(T * kDim); h1 = dev<float>(T * 12288); sh = dev<float>(T * kDim); acc = dev<float>(T * kLat); z = dev<float>(T * kLat);
-        up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>(T * 262144);
-        mq = dev<float>(T * kMqaRows); part = dev<float>(T * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
-        ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw);
-        cand_cnt = dev<int>(T); HC = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
-        ent_slot = dev<int>(kEnt); sel = dev<int>(T * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>(T * (size_t) ctx); best = dev<unsigned long long>(T); C = dev<Ctl>(1);
+        up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>((size_t) kHeadRows * 262144);
+        mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
+        ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw); qlin = dev<float>(T * kQkvRow);
+        cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
+        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrp); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         pf_n = std::min(kPred, env_int("NC_PF", 0));
         pred = env_int("NC_PRED", 0) || pf_n > 0;
         if (pred) { HP = pin<HostPred>((size_t) n_moe); rt2 = dev<float>(T * 1280); }
-        hemb = pin<float>(T * kDim); hlogits = pin<float>(T * 262144); hbest = pin<unsigned long long>(T);
+        hemb = pin<float>(T * kDim); hlogits = pin<float>((size_t) kHeadRows * 262144); hbest = pin<unsigned long long>(kHeadRows);
         fprintf(stderr, "dense weights %.2f GiB in VRAM (%.1f s)\n", dense_bytes / 1073741824.0, ms_since(t0) / 1e3);
         ex.join();
         fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
@@ -378,12 +380,13 @@ struct Engine {
         if (l.mix == 'M') {
             P(0);
             gv(l.in, 0, x, kDim, rawlin, kRaw, T);
-            P(1);
-            k_ring<<<T * 19, 256, 0, st>>>(rawlin, C, l.raw);
             P(2);
-            k_conv<<<T * kHeads, 128, 0, st>>>(l.raw, l.conv, l.alog, l.dtb, C, l.qkv);
+            k_conv<<<T * kHeads, 128, 0, st>>>(l.raw, rawlin, l.conv, l.alog, l.dtb, C, qlin);
             P(3);
-            k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, l.raw, l.onorm, C, T, att);
+            k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, qlin, rawlin, l.onorm, C, T, att);
+            P(1);
+            const int r0 = std::max(0, T - 16);   // the rings keep the window's last 16 rows
+            k_ring2<<<(T - r0) * 36, 256, 0, st>>>(rawlin, qlin, C, r0, l.raw, l.qkv);
             P(4);
             gv(l.out, 0, att, 1536, mix, kDim, T);
         } else {
@@ -394,13 +397,18 @@ struct Engine {
             if (lng) {
                 k_ln<<<T, 256, 0, st>>>(x, l.iqn, l.iqb, xn);
                 gv(l.iq, 0, xn, kDim, iqv, 512, T);
-                k_iscore<<<T * kIdxBlocks, 256, 0, st>>>(iqv, mq, kMqaRows, l.IK, C, isc, ctx);
-                k_topsel<<<T, 1024, 0, st>>>(isc, C, ctx, sel);
             }
-            P(7);
-            k_att1v<<<T * kAttBlocks, 256, 0, st>>>(mq, kMqaRows, l.K, l.V, sel, C, part);
-            P(8);
-            k_att2<<<T * 16, 256, 0, st>>>(part, C, att);
+            for (int t0 = 0; t0 < T; t0 += kHeadRows) {   // the scores and partial sums: kHeadRows rows at a time
+                const int n = std::min(kHeadRows, T - t0);
+                if (lng) {
+                    k_iscore<<<n * kIdxBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
+                    k_topsel<<<n, 1024, 0, st>>>(isc, C, ctx, sel, t0);
+                }
+                P(7);
+                k_att1v<<<n * kAttBlocks, 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                P(8);
+                k_att2<<<n * 16, 256, 0, st>>>(part, C, att + (size_t) t0 * 4096, t0);
+            }
             P(9);
             gv(l.out, 0, att, 4096, mix, kDim, T);
         }
@@ -429,8 +437,14 @@ struct Engine {
             P(14);
             static const int ev = env_int("NC_EXP", 3);
             if (ev == 3) {
-                k_exp1m<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
-                k_exp2m<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
+                if (T <= 4) {   // short windows: groups of 4 (less shared memory, more blocks per SM)
+                    k_exp1m<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
+                    k_exp2m<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
+                } else {
+                    k_groups<<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_exp1m<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
+                    k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                }
             } else if (ev == 1) {
                 k_exp1<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att);
                 k_exp2<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
@@ -447,9 +461,18 @@ struct Engine {
         gv(l.up, 0, z, kLat, up2, kDim, T);
     }
     void enqueue_trunk(int T) {
-        k_ctl<<<1, 32, 0, st>>>(hC, C);   // not a copy: the copy engine may be busy with experts
-        k_wrT<768><<<T, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
-        for (int b = 0; b < 40; ++b) {
+        for (int s = 0; s <= 40; ++s) enqueue_seg(s, T);
+    }
+    /// Segment s of the trunk: block s (the window's start before block 0), or the head (s = 40).  A long window is
+    /// launched segment by segment (step), so that the launch queue never fills while the card waits for the host.
+    void enqueue_seg(int s, int T) {
+        if (s == 40) { if (!nh_now) enqueue_head(hid, T); return; }
+        if (s == 0) {
+            k_ctl<<<1, 32, 0, st>>>(hC, C);   // not a copy: the copy engine may be busy with experts
+            k_wrT<768><<<T, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
+        }
+        {
+            const int b = s;
             Layer& l = L[(size_t) b];
             const bool tp = b == tap_b;
             if (tp) { tapc(0, xa, kDim, kDim, T); tapc(1, xs, kDim, kDim, T); }
@@ -472,13 +495,13 @@ struct Engine {
             }
             if (dbg) k_mean3<<<T, 256, 0, st>>>(R, dbg + (size_t) b * kMaxT * kDim);
         }
-        if (!nh_now) enqueue_head(hid, T);
     }
     void enqueue_head(const float* x, int T, bool draft = false) {
         const Mat& h = draft ? draft_head : head;
+        if (T > kHeadRows) { x += (size_t) (T - 1) * kDim; T = 1; }   // a long prompt window: its last row only (head_off)
         P(19);
         gv(h, 0, x, kDim, logits, 262144, T);
-        k_zero64<<<1, 32, 0, st>>>(best, kMaxT);
+        k_zero64<<<1, 32, 0, st>>>(best, kHeadRows);
         P(20);
         k_argmax<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best);
         if (!draft) {
@@ -501,6 +524,27 @@ struct Engine {
         moe_end(l, T);
         k_wrT<768><<<T, 768, 0, st>>>(R, sh, up2, kDim, m_ffn, hid, xs);
         if (!nh_now) enqueue_head(hid, T, true);
+    }
+    std::map<int, cudaGraphExec_t> seg_graphs;
+    void enq_seg(int key, int s, int T) {
+        const int k = key % 10000;
+        nh_now = key >= 10000; lng = k >= 1000;
+        enqueue_seg(s, T);
+        lng = false; nh_now = false;
+    }
+    void prepare_segs(int key, int T) {
+        if (!env_int("NC_GRAPH", 1)) return;
+        for (int s = 0; s <= 40; ++s) {
+            auto& g = seg_graphs[key * 64 + s];
+            if (g) continue;
+            cudaGraph_t gr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed)); enq_seg(key, s, T); CK(cudaStreamEndCapture(st, &gr));
+            CK(cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0)); CK(cudaGraphDestroy(gr));
+        }
+    }
+    void launch_seg(int key, int s, int T) {
+        if (!env_int("NC_GRAPH", 1)) { enq_seg(key, s, T); cudaStreamQuery(st); return; }
+        CK(cudaGraphLaunch(seg_graphs.at(key * 64 + s), st)); cudaStreamQuery(st);
     }
     void launch(int key, int T) {
         static const bool use = env_int("NC_GRAPH", 1) != 0;
@@ -537,7 +581,8 @@ struct Engine {
                     die("the card stopped before MoE layer " + std::to_string(mi) + ": " + cudaGetErrorString(cudaGetLastError()));
             }
         t_wait += ms_since(a); a = Clock::now();
-        CpuJob j[kEnt]; int n = 0; int16_t at[kExperts]; memset(at, -1, sizeof at);
+        static std::vector<CpuJob> jv((size_t) kMaxJobs);
+        CpuJob* j = jv.data(); int n = 0; int16_t at[kExperts]; memset(at, -1, sizeof at);
         for (int t = 0; t < T; ++t)
             for (int k = 0; k < kTopK; ++k) {
                 const int e = H.id[t][k]; ++n_used;
@@ -647,7 +692,8 @@ struct Engine {
     }
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
     void step(const int* tok, int T) {
-        hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; up_at_step = n_up;
+        hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = commit; up_at_step = n_up;
+        head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok, T);
         if (dyn_up && slots) {
             // the last step's copies end before this step routes; the scores fade once per step
@@ -662,27 +708,43 @@ struct Engine {
             for (float& v : score) v *= dyn_decay;
         }
         if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
-        launch(T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
-        for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
+        const int key = T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0);
+        if (T > kHeadRows) {
+            // a long window, segment by segment: blocks up to the next MoE block are queued before the host serves a layer
+            // every segment's graph exists before the first launch: building one while the card waits for the host
+            // could wait for the card (the window would never end)
+            prepare_segs(key, T);
+            int next = 0;
+            auto upto = [&](int s) { while (next <= s) launch_seg(key, next++, T); };
+            for (int m = 0; m < n_moe - 1; ++m) { upto(m + 1 < n_moe - 1 ? moe_block[(size_t) m + 1] : 40); serve_moe(m, T); }
+            upto(40);
+        } else {
+            launch(key, T);
+            for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
+        }
         if (dyn_up && slots) {
             const auto f0 = Clock::now();
             static const int early = env_int("NC_UP_EARLY", 0);
-            flush(early > 0 ? std::max(0, dyn_up - (int) (n_up - up_at_step)) : dyn_up);
+            // a long window: NC_UP_LONG copies per 16 rows (the cache follows a long prompt's topic as often as before)
+            static const int up_long = env_int("NC_UP_LONG", 12);
+            const int budget = T > kHeadRows ? up_long * ((T + 15) / 16) : dyn_up;
+            flush(early > 0 ? std::max(0, budget - (int) (n_up - up_at_step)) : budget);
             std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
             t_flush += ms_since(f0);
         }
         finish(); prof_collect();
-        spos = pos; ++n_steps;
+        spos = commit ? pos + T : pos; ++n_steps;
     }
     /// The MTP block over the T rows of the last trunk step: tok_next[t] is the token after row t.  Same pos as that step.
     void mtp_step(const int* tok_next, int T) {
-        hC->pos = pos; hC->spos = spos; hC->seq = ++seq;
+        hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->commit = 0;
+        head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok_next, T);
         launch(100 + T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
     }
-    int best_of(int t) const { return (int) (0xffffffffu - (uint32_t) hbest[t]); }
+    int best_of(int t) const { return (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
 };
 
 
@@ -691,7 +753,7 @@ struct Engine {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 16); bool srv = false;
+    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 128); bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
@@ -707,7 +769,8 @@ int main(int argc, char** argv) {
         fflush(stdout); fflush(stderr); _exit(rc);
     }
     FILE* bf = getenv("NC_DUMP_BLOCKS") ? fopen(getenv("NC_DUMP_BLOCKS"), "wb") : nullptr;
-    std::vector<float> hb((size_t) 40 * kMaxT * kDim);
+    std::vector<float> hb(bf ? (size_t) 40 * kMaxT * kDim : 0);
+    if (!dump.empty() || !dump_mtp.empty()) win = std::min(win, kHeadRows);   // the dumps need every row's logits
     if (bf) E.dbg = E.dev<float>(hb.size());
     if (getenv("NC_DBG_BLOCK")) { E.tap_b = atoi(getenv("NC_DBG_BLOCK")); E.tap = E.dev<float>((size_t) 8 * kMaxT * 4096); }
     std::vector<int> tok;
@@ -723,7 +786,9 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < tok.size();) {
         const int T = (int) std::min<size_t>((size_t) win, tok.size() - i);
         E.nohead = !df && !mf && i + (size_t) T < tok.size() && !env_int("NC_PROMPT_HEAD", 0);
+        E.commit = true;
         E.step(tok.data() + i, T);
+        E.commit = false;
         E.nohead = false;
         if (df) { CK(cudaMemcpy(E.hlogits, E.logits, (size_t) T * 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, (size_t) T * 262144, df); }
         nx = E.best_of(T - 1);
@@ -773,7 +838,14 @@ int main(int argc, char** argv) {
     const bool use_mtp = env_int("NC_MTP", 0) != 0;
     int64_t n_draft = 0, n_acc = 0;
     if (!use_mtp)
-        for (int i = 0; i < n; ++i) { printf("%d%s", nx, i + 1 < n ? "," : "\n"); E.step(&nx, 1); E.pos++; nx = E.best_of(0); }
+    {
+        FILE* ddf = getenv("NC_DUMP_DECODE") ? fopen(getenv("NC_DUMP_DECODE"), "wb") : nullptr;   // the decode steps' logits (test)
+        for (int i = 0; i < n; ++i) {
+            printf("%d%s", nx, i + 1 < n ? "," : "\n"); E.step(&nx, 1); E.pos++; nx = E.best_of(0);
+            if (ddf) { CK(cudaMemcpy(E.hlogits, E.logits, (size_t) 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, 262144, ddf); }
+        }
+        if (ddf) fclose(ddf);
+    }
     else {
         int d = -1, emitted = 0;
         auto emit = [&](int tk) { if (emitted < n) printf("%d%s", tk, ++emitted < n ? "," : "\n"); };
