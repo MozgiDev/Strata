@@ -213,6 +213,8 @@ def build_request(req: dict, default_effort: str) -> ChatCompletionRequest:
                 args = f.get("arguments", "{}")
                 calls.append(ToolCall(id=str(c.get("id") or "")[-9:].rjust(9, "0"), function=FunctionCall(name=f.get("name", ""), arguments=args if isinstance(args, str) else json.dumps(args))))
             txt = text_of(m.get("content"))
+            if not txt and not calls:
+                continue    # an empty reply (cut, or all thinking): the tokenizer refuses it, the next user turn follows the last
             msgs.append(AssistantMessage(content=txt if txt else None, tool_calls=calls or None))
         elif role == "tool":
             msgs.append(ToolMessage(content=text_of(m.get("content")), tool_call_id=str(m.get("tool_call_id") or "")[-9:].rjust(9, "0")))
