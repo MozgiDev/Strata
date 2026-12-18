@@ -24,6 +24,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+WEB = Path(__file__).resolve().parents[3] / "terminal" / "serve" / "web"
+WEB_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+             ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2"}
+
 from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
@@ -231,6 +235,8 @@ class Service:
         self.engine = Engine(cfg)
         self.model = cfg.get("model_name", "nemochonk-nano")
         self.effort = cfg.get("reasoning_effort", "high")
+        self.live = {"state": "idle", "tok_s": 0.0, "queued": 0}
+        self.requests = []
 
     def run(self, req: dict, emit):
         """emit(kind, delta) for 'text' / 'reasoning'; returns (reply, done fields)."""
@@ -250,20 +256,40 @@ class Service:
         stops = [stops] if isinstance(stops, str) else list(stops)
         state = {"stop": False}
 
+        live = self.live
+        live["queued"] += 1
+        gen = {"n": 0, "t": None}
+
         def on_token(t):
+            now = time.time()
+            if gen["t"] is None:
+                gen["t"] = now
+                live["state"] = "generating"
+            gen["n"] += 1
+            if gen["n"] > 1:
+                live["tok_s"] = (gen["n"] - 1) / max(now - gen["t"], 1e-3)
             kind, d = rep.feed(t)
             if d:
                 emit(kind, d)
             if stops and any(s and s in rep.text for s in stops):
                 state["stop"] = True
 
-        with self.engine.lock:
-            t0 = time.time()
-            done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"])
+        try:
+            with self.engine.lock:
+                live["queued"] -= 1
+                live.update(state="reading", prompt_total=len(ids), tok_s=0.0)
+                t0 = time.time()
+                done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"])
+        finally:
+            live["state"] = "idle"
         kind, d = rep.finish()
         if d:
             emit(kind, d)
         done["wall_s"] = time.time() - t0
+        self.requests.insert(0, {"time": t0, "prompt_tokens": done["prompt"], "completion_tokens": done["produced"],
+                                 "prompt_ms": done["prompt_ms"], "gen_ms": done["gen_ms"],
+                                 "tok_s": 1000 * done["produced"] / max(done["gen_ms"], 1e-3), "finish": done["finish"]})
+        del self.requests[20:]
         log(f"done: prompt {done['prompt']} tok in {done['prompt_ms']:.0f} ms, {done['produced']} generated in {done['gen_ms']:.0f} ms"
             f" ({1000 * done['produced'] / max(done['gen_ms'], 1e-3):.1f} tok/s), finish {done['finish']}")
         return rep, done
@@ -293,9 +319,45 @@ def make_handler(svc: Service):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _file(self, f: Path, ctype: str):
+            b = f.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def _web(self, path: str) -> bool:
+            """Strata's web page (terminal/serve/web of this checkout): /, /web/<file>, its fonts, locales and KaTeX."""
+            if path in ("", "/"):
+                f = WEB / "index.html"
+                if f.is_file():
+                    self._file(f, "text/html; charset=utf-8")
+                    return True
+                return False
+            if path.startswith("/fonts/"):
+                path = "/web" + path
+            if not path.startswith("/web/") or any(c in path for c in ("\\", ":", "%", "\0")) or ".." in path:
+                return False
+            f = (WEB / path[len("/web/"):]).resolve()
+            ctype = WEB_TYPES.get(f.suffix)
+            if ctype and f.is_relative_to(WEB.resolve()) and f.is_file():
+                self._file(f, ctype)
+                return True
+            return False
+
         def do_GET(self):
-            if self.path.startswith("/health"):
-                self._json(200, {"status": "ok"})
+            path = self.path.split("?", 1)[0]
+            if self._web(path):
+                return
+            if path in ("/health", "/api/health"):
+                self._json(200, {"status": "ok", "max_context": svc.engine.ctx, "model": svc.model, "family": "nemochonk",
+                                 "images": False, "api_key": False, "image_generation": False, "loaded": True,
+                                 "service": "strata"})
+            elif path == "/metrics":
+                self._json(200, {"live": dict(svc.live, model=svc.model), "hardware": {}, "hardware_static": {},
+                                 "engine": {"model": svc.model}, "history": {}, "requests": list(svc.requests)})
             elif self.path.startswith("/v1/models"):
                 self._json(200, {"object": "list", "data": [{"id": svc.model, "object": "model", "owned_by": "local",
                                                               "context_length": svc.engine.ctx, "max_model_len": svc.engine.ctx}]})
