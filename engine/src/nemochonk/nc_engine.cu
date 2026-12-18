@@ -133,7 +133,7 @@ struct Engine {
     uint8_t* experts = nullptr; bool pinned = false; size_t reg_end = 0;   // experts below reg_end are page-locked
     // the adaptive cache (NC_UP > 0): after each layer, up to NC_UP experts the host just computed are copied into the
     // slots of that layer's least used resident experts; the copies run on the copy engine while the card works
-    int dyn_up = 0; float dyn_decay = 0.97f; std::vector<float> score; cudaEvent_t ev_up = nullptr; int64_t n_up = 0;
+    int dyn_up = 0; float dyn_decay = 0.97f; std::vector<float> score; cudaEvent_t ev_up = nullptr; int64_t n_up = 0, up_at_step = 0;
     int16_t* cells = nullptr; unsigned n_cell = 0;   // page-locked values for the table updates, a ring
     cudaStream_t st = nullptr, cp = nullptr;
     std::unique_ptr<CpuPool> cpu;
@@ -199,7 +199,7 @@ struct Engine {
         for (char ch : pk.pattern) { if (ch == 'M' || ch == '*') { L.push_back({}); L.back().mix = ch; } else L.back().ffn = ch; }
         L.push_back({}); L.back().mix = '*'; L.back().ffn = 'E';
         const int Bg = env_int("NC_B_GDP", 8), Bs = env_int("NC_B_SHARED", 8), Bh = env_int("NC_B_HEAD", 6), Ba = env_int("NC_B_ATT", 8),
-                  Br = env_int("NC_B_ROUTE", 16), Bu = env_int("NC_B_UP", 16);
+                  Br = env_int("NC_B_ROUTE", 8), Bu = env_int("NC_B_UP", 8);
         std::thread ex([&] { load_experts(); });
         { const Entry& x = pk.at("tok_embeddings.weight"); emb.resize((size_t) x.n / 2); pk.read(x, emb.data()); }
         for (size_t b = 0; b < L.size(); ++b) {
@@ -507,7 +507,12 @@ struct Engine {
         }
         _mm_sfence(); HI[mi].seq = seq; _mm_sfence();
         t_cpu += ms_since(a);
-        if (dyn_up && slots) adapt(mi, T);
+        if (dyn_up && slots) {
+            adapt(mi, T);
+            // NC_UP_EARLY=k: a share of the copies after every k-th layer, so that they spread over the step
+            static const int early = env_int("NC_UP_EARLY", 0);
+            if (early > 0 && mi < n_moe - 1 && (mi + 1) % early == 0) flush((dyn_up * early + n_moe - 2) / (n_moe - 1));
+        }
     }
     /// the ring is safe: each step waits for the last step's copies, and a step makes far fewer than 65536 updates
     void set_tab(int i, int v) {
@@ -528,13 +533,14 @@ struct Engine {
     }
     /// After the last MoE layer of a step, while the card computes the head: the best candidates replace the least used
     /// resident experts of their layer that this step did not use.  The copies share PCIe with nothing then.
-    void flush() {
+    void flush(int budget = -1) {
+        if (budget < 0) budget = dyn_up;
         for (auto& c : pend) c.first = score[(size_t) c.second];
         std::sort(pend.begin(), pend.end(), [](auto& a, auto& b) { return a.first > b.first; });
         static const bool nocopy = env_int("NC_NOCOPY", 0) != 0;   // timing test only: wrong results
         int n = 0;
         for (auto& c : pend) {
-            if (n >= dyn_up) break;
+            if (n >= budget) break;
             const int mi = c.second / kExperts, e = c.second % kExperts;
             if (((size_t) c.second + 1) * kRec > reg_end) continue;     // only page-locked memory copies in the background
             const float* sc = score.data() + (size_t) mi * kExperts; int16_t* hs = hslot + (size_t) mi * kExperts;
@@ -548,7 +554,7 @@ struct Engine {
             set_tab(mi * kExperts + e, sl);
             ++n; ++n_up;
         }
-        pend.clear(); std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
+        pend.clear();
     }
     void finish() {
         const auto a = Clock::now();
@@ -558,7 +564,7 @@ struct Engine {
     }
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
     void step(const int* tok, int T) {
-        hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr;
+        hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; up_at_step = n_up;
         put_emb(tok, T);
         if (dyn_up && slots) {
             // the last step's copies end before this step routes; the scores fade once per step
@@ -575,7 +581,13 @@ struct Engine {
         if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
         launch(T + (pos + T > kTopAtt ? 1000 : 0), T);
         for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
-        if (dyn_up && slots) { const auto f0 = Clock::now(); flush(); t_flush += ms_since(f0); }
+        if (dyn_up && slots) {
+            const auto f0 = Clock::now();
+            static const int early = env_int("NC_UP_EARLY", 0);
+            flush(early > 0 ? std::max(0, dyn_up - (int) (n_up - up_at_step)) : dyn_up);
+            std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
+            t_flush += ms_since(f0);
+        }
         finish(); prof_collect();
         spos = pos; ++n_steps;
     }
