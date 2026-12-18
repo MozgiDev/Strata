@@ -108,8 +108,8 @@ constexpr int kC1 = 16, kC2 = 4;                  // groups per task
 constexpr int kT1 = kG1 / kC1, kT2 = kG2 / kC2;
 
 struct alignas(64) Slot {                         // one job's intermediate state
-    alignas(64) float h[kMaxT][kHid];
-    Act2 a2[kMaxT];
+    alignas(64) float h[kJobT][kHid];
+    Act2 a2[kJobT];
     std::atomic<int> left{0};                     // w1 tasks not finished
     std::atomic<int> ready{0};
 };

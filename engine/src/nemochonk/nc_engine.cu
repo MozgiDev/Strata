@@ -527,7 +527,7 @@ struct Engine {
                 if (!prof_out.empty()) prof_out[(size_t) mi * kExperts + (e < 0 ? -1 - e : e)] += 1.f;
                 if (e < 0) continue;
                 ++n_miss;
-                if (at[e] < 0) { at[e] = (int16_t) n; j[n].rec = rec(mi, e); j[n++].nt = 0; }
+                if (at[e] < 0 || j[at[e]].nt == kJobT) { at[e] = (int16_t) n; j[n].rec = rec(mi, e); j[n++].nt = 0; }
                 CpuJob& J = j[at[e]]; J.tok[J.nt] = t; J.w[J.nt++] = H.w[t][k];
             }
         n_jobs += n;
@@ -734,6 +734,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "indexer dump: layer %d, %d keys\n", lm, nk);
     }
     fprintf(stderr, "prompt %zu tokens, %.1f tok/s\n", tok.size(), tok.size() / ms_since(t0) * 1e3);
+    if (E.prof_on && getenv("NC_PROF_PROMPT")) {
+        double tot = 0; for (int i = 0; i < 22; ++i) tot += E.cat_ms[i];
+        for (int i = 0; i < 22; ++i) if (E.cat_ms[i] > 0) fprintf(stderr, "  prompt group %2d %9.1f ms %5.1f %%\n", i, E.cat_ms[i], 100 * E.cat_ms[i] / tot);
+    }
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
     E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0; E.t_pf = 0;
     t0 = Clock::now();

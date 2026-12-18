@@ -719,11 +719,14 @@ __device__ __forceinline__ void exp_rows(const uint8_t* codes, const uint8_t* sc
         default: exp_rowsN<4>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
     }
 }
-/// The entries that share entry e's slot, if e is the first to name it; 0 otherwise.  ne = T * kTopK.
+/// The entries that share entry e's slot, if e starts a group of up to 4 of them (the 1st, 5th, ... to name the slot);
+/// 0 otherwise.  ne = T * kTopK.
 __device__ __forceinline__ int exp_group(const int* __restrict__ ent_slot, int e, int ne, int (&ents)[4]) {
     const int sl = ent_slot[e];
     if (sl < 0) return 0;
-    for (int i = 0; i < e; ++i) if (ent_slot[i] == sl) return 0;
+    int before = 0;
+    for (int i = 0; i < e; ++i) before += ent_slot[i] == sl;
+    if (before & 3) return 0;
     int n = 0;
     for (int i = e; i < ne && n < 4; ++i) if (ent_slot[i] == sl) ents[n++] = i;
     return n;
