@@ -155,6 +155,7 @@ int serve(Engine& E, int win) {
         if (starts_with(seq, E.pos)) keep = E.pos;
         else if (sn.ok && starts_with(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
         else E.reset();
+        E.kv_fit((long long) ids.size(), true);   // a new or shorter conversation gives the keys' spare slots back
         seq = ids;
         int nx = -1, d = -1;
         for (size_t i = (size_t) keep; i < ids.size();) {

@@ -278,6 +278,10 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
 }
 
 // ---- multi-query attention without positions ---------------------------------------------------------------------
+/// The keys of every MQA layer share one array, position-major: K (256 halves), V (256) and IK (128) of a layer are
+/// 640 halves at the layer's offset, and position p is c_kvs halves after position p - 1 (negative when the array grows
+/// down from the top of the expert pool, NC_KV_ELASTIC).
+__constant__ long long c_kvs;
 /// Stores the window's k, v and indexer keys (LayerNorm) at their positions.
 __global__ void k_kvput(const float* __restrict__ raw, int ldr, const float* __restrict__ kn, const float* __restrict__ kb, const Ctl* C,
                         __half* __restrict__ K, __half* __restrict__ V, __half* __restrict__ IK) {
@@ -287,8 +291,8 @@ __global__ void k_kvput(const float* __restrict__ raw, int ldr, const float* __r
     const float* r = raw + (size_t) t * ldr + 4096;
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-        K[(size_t) (pos + t) * 256 + j * 128 + i] = __float2half(r[j * 128 + i]);
-        V[(size_t) (pos + t) * 256 + j * 128 + i] = __float2half(r[256 + j * 128 + i]);
+        K[(long long) (pos + t) * c_kvs + j * 128 + i] = __float2half(r[j * 128 + i]);
+        V[(long long) (pos + t) * c_kvs + j * 128 + i] = __float2half(r[256 + j * 128 + i]);
     }
     const float x = r[512 + i];
     const float a = warp_sum(x), b = warp_sum(x * x);
@@ -296,7 +300,7 @@ __global__ void k_kvput(const float* __restrict__ raw, int ldr, const float* __r
     __syncthreads();
     const float mean = (s[0][0] + s[1][0] + s[2][0] + s[3][0]) / 128.f;
     const float var = (s[0][1] + s[1][1] + s[2][1] + s[3][1]) / 128.f - mean * mean;
-    IK[(size_t) (pos + t) * 128 + i] = __float2half((x - mean) * rsqrtf(fmaxf(var, 0.f) + 1e-6f) * kn[i] + kb[i]);
+    IK[(long long) (pos + t) * c_kvs + i] = __float2half((x - mean) * rsqrtf(fmaxf(var, 0.f) + 1e-6f) * kn[i] + kb[i]);
 }
 constexpr int kAttChunk = 32;    // keys per block
 constexpr int kAttPart = 16 * 258;
@@ -331,7 +335,7 @@ __global__ void __launch_bounds__(256) k_iscore(const float* __restrict__ iq, co
     if (threadIdx.x < 4) w[threadIdx.x] = mq[(size_t) t * ldr + 4736 + threadIdx.x] * 0.044194173824159216f;   // 1 / sqrt(512)
     __syncthreads();
     for (int n = b * 256 + threadIdx.x; n < nk; n += kIdxBlocks * 256) {
-        const __half2* k = (const __half2*) (IK + (size_t) n * 128);
+        const __half2* k = (const __half2*) (IK + (long long) n * c_kvs);
         float d[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 8
         for (int i = 0; i < 64; ++i) {
@@ -343,6 +347,122 @@ __global__ void __launch_bounds__(256) k_iscore(const float* __restrict__ iq, co
 #pragma unroll
         for (int h = 0; h < 4; ++h) s = fmaf(w[h], fmaxf(d[h], 0.f), s);
         sc[(size_t) t * ctx + n] = s;
+    }
+}
+/// k_iscore for up to 4 rows (decode, MTP check): 16 lanes per key, each with 8 of its 128 dims (one 256-byte read per
+/// key, every key read once for all the rows); the queries' matching dims stay in registers, sums over the 16 lanes.
+constexpr int kIs4Blocks = 112;
+template <int R>
+__global__ void __launch_bounds__(256) k_iscore4(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
+                                                 const Ctl* C, float* __restrict__ sc, int ctx, int t0) {
+    const int p0 = C->pos + t0, nkmax = p0 + R;
+    if (nkmax <= kTopAtt) return;
+    const int l = threadIdx.x & 15, half = (threadIdx.x >> 4) & 1, warp = threadIdx.x >> 5;
+    float q[R][4][8], w[R][4];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            w[r][h] = mq[(size_t) r * ldr + 4736 + h] * 0.044194173824159216f;
+            const float4* x = (const float4*) (iq + (size_t) r * 512 + h * 128 + l * 8);
+            const float4 a = x[0], b = x[1];
+            q[r][h][0] = a.x; q[r][h][1] = a.y; q[r][h][2] = a.z; q[r][h][3] = a.w; q[r][h][4] = b.x; q[r][h][5] = b.y; q[r][h][6] = b.z; q[r][h][7] = b.w;
+        }
+    for (int base = (blockIdx.x * 8 + warp) * 2; base < nkmax; base += gridDim.x * 16) {   // the same trips for the whole warp
+        const int n = base + half;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (n < nkmax) v = __ldg((const uint4*) (IK + (long long) n * c_kvs) + l);
+        const __half2* hv = (const __half2*) &v;
+        float f[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 t = __half22float2(hv[j]); f[2 * j] = t.x; f[2 * j + 1] = t.y; }
+        float d[R][4];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float a = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) a = fmaf(f[j], q[r][h][j], a);
+#pragma unroll
+                for (int o = 8; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+                d[r][h] = a;
+            }
+        if (l == 0)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (n < p0 + r + 1) {
+                    float s = 0.f;
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) s = fmaf(w[r][h], fmaxf(d[r][h], 0.f), s);
+                    sc[(size_t) r * ctx + n] = s;
+                }
+    }
+}
+/// k_iscore for a window's chunk of up to 16 rows: tiles of 128 keys, read once for all the rows (the one-key-per-thread
+/// kernel reads every key once per row).  Thread = (8 keys, 1 row), the 4 heads of its row: 32 sums over the 128 dims.
+/// The queries stay in shared memory; the keys pass through it 32 dims at a time, dims-major.  Grid-stride over tiles.
+constexpr int kItKeys = 128, kItDims = 32, kItBlocks = 56;
+__global__ void __launch_bounds__(256) k_iscore16(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
+                                                  const Ctl* C, float* __restrict__ sc, int ctx, int t0, int n) {
+    const int p0 = C->pos + t0, nkmax = p0 + n;          // row r sees the keys < p0 + r + 1
+    if (nkmax <= kTopAtt) return;
+    __shared__ float4 qs[16 * 128];                       // [row][dim]: the 4 heads (32 KB)
+    __shared__ __align__(16) __half ks[kItDims * kItKeys]; // [dim][key] (8 KB)
+    __shared__ float w[16][4];
+    const int id = threadIdx.x, row = id >> 4, kg = id & 15;
+    for (int i = id; i < 16 * 128; i += 256) {
+        const int r = i >> 7, d = i & 127;
+        const float* q = iq + (size_t) r * 512 + d;
+        qs[i] = r < n ? make_float4(q[0], q[128], q[256], q[384]) : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if (id < 64) { const int r = id >> 2, h = id & 3; w[r][h] = r < n ? mq[(size_t) r * ldr + 4736 + h] * 0.044194173824159216f : 0.f; }
+    const int nkr = p0 + row + 1;
+    for (int tile = blockIdx.x; tile * kItKeys < nkmax; tile += gridDim.x) {
+        const int k0 = tile * kItKeys;
+        float a[8][4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[j][0] = a[j][1] = a[j][2] = a[j][3] = 0.f;
+        for (int d0 = 0; d0 < 128; d0 += kItDims) {
+            __syncthreads();
+            // 128 keys x 32 dims: 512 pieces of 8 halves, key-fastest (the stores to ks do not collide)
+            for (int i = id; i < kItKeys * (kItDims / 8); i += 256) {
+                const int kk = i & (kItKeys - 1), c8 = i / kItKeys, key = k0 + kk;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (key < nkmax) v = __ldg((const uint4*) (IK + (long long) key * c_kvs + d0 + c8 * 8));
+                const __half* h = (const __half*) &v;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) ks[(c8 * 8 + j) * kItKeys + kk] = h[j];
+            }
+            __syncthreads();
+#pragma unroll 4
+            for (int d = 0; d < kItDims; ++d) {
+                const float4 q = qs[row * 128 + d0 + d];
+                const uint4 kv = *(const uint4*) (ks + d * kItKeys + kg * 8);
+                const __half2* kh = (const __half2*) &kv;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __half22float2(kh[j]);
+                    a[2 * j][0] = fmaf(f.x, q.x, a[2 * j][0]); a[2 * j][1] = fmaf(f.x, q.y, a[2 * j][1]);
+                    a[2 * j][2] = fmaf(f.x, q.z, a[2 * j][2]); a[2 * j][3] = fmaf(f.x, q.w, a[2 * j][3]);
+                    a[2 * j + 1][0] = fmaf(f.y, q.x, a[2 * j + 1][0]); a[2 * j + 1][1] = fmaf(f.y, q.y, a[2 * j + 1][1]);
+                    a[2 * j + 1][2] = fmaf(f.y, q.z, a[2 * j + 1][2]); a[2 * j + 1][3] = fmaf(f.y, q.w, a[2 * j + 1][3]);
+                }
+            }
+        }
+        if (row < n) {
+            float* o = sc + (size_t) row * ctx;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int key = k0 + kg * 8 + j;
+                if (key < nkr) {
+                    float s = 0.f;
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) s = fmaf(w[row][h], fmaxf(a[j][h], 0.f), s);
+                    o[key] = s;
+                }
+            }
+        }
     }
 }
 /// The kTopAtt best keys of each row, exactly: a radix select over the order-preserving bits (12 + 12 + 8), then one
@@ -413,7 +533,7 @@ __global__ void k_att1(const float* __restrict__ qr, int ldr, const __half* __re
 #pragma unroll
         for (int j = 0; j < 8; ++j) q0[h][j] = q[(w * 2 + h) * 256 + j * 32 + l];
     for (int i = n0; i < n1; ++i) {
-        const __half* k = K + (size_t) (sel ? sel[i] : i) * 256;
+        const __half* k = K + (long long) (sel ? sel[i] : i) * c_kvs;
         float a = 0.f, b = 0.f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) { const float x = __half2float(k[j * 32 + l]); a += x * q0[0][j]; b += x * q0[1][j]; }
@@ -431,7 +551,7 @@ __global__ void k_att1(const float* __restrict__ qr, int ldr, const __half* __re
         for (int j = 0; j < 8; ++j) v[j] = 0.f;
         for (int i = n0; i < n1; ++i) {
             const float p = expf(s[i - n0] - m);
-            const __half* x = V + (size_t) (sel ? sel[i] : i) * 256;
+            const __half* x = V + (long long) (sel ? sel[i] : i) * c_kvs;
             tot += p;
 #pragma unroll
             for (int j = 0; j < 8; ++j) v[j] += p * __half2float(x[j * 32 + l]);
@@ -458,7 +578,7 @@ __global__ void __launch_bounds__(256) k_att1v(const float* __restrict__ qr, int
     for (int i = id; i < 16 * 64; i += 256) q4[i] = *(const float4*) (q + i * 4);
     for (int i = id; i < kAttChunk * 128; i += 256) {
         const int r = i >> 7, cw = i & 127;
-        kv[r * 129 + cw] = r < cnt ? ((const uint32_t*) (K + (size_t) (sel ? sel[n0 + r] : n0 + r) * 256))[cw] : 0u;
+        kv[r * 129 + cw] = r < cnt ? ((const uint32_t*) (K + (long long) (sel ? sel[n0 + r] : n0 + r) * c_kvs))[cw] : 0u;
     }
     __syncthreads();
     {
@@ -484,7 +604,7 @@ __global__ void __launch_bounds__(256) k_att1v(const float* __restrict__ qr, int
     __syncthreads();
     for (int i = id; i < kAttChunk * 128; i += 256) {
         const int r = i >> 7, cw = i & 127;
-        kv[r * 129 + cw] = r < cnt ? ((const uint32_t*) (V + (size_t) (sel ? sel[n0 + r] : n0 + r) * 256))[cw] : 0u;
+        kv[r * 129 + cw] = r < cnt ? ((const uint32_t*) (V + (long long) (sel ? sel[n0 + r] : n0 + r) * c_kvs))[cw] : 0u;
     }
     __syncthreads();
     float v[16];
