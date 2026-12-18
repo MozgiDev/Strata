@@ -118,6 +118,7 @@ struct Engine {
     size_t dense_bytes = 0;
     float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin;
     int *ent_slot, *sel;
+    float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
     Ctl *C, *hC;
     int16_t *slot_tab, *hslot;              // [29][512]
@@ -245,7 +246,7 @@ struct Engine {
         up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>(T * 262144);
         mq = dev<float>(T * kMqaRows); part = dev<float>(T * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
         ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw);
-        ent_slot = dev<int>(kEnt); sel = dev<int>(T * kTopAtt); best = dev<unsigned long long>(T); C = dev<Ctl>(1);
+        ent_slot = dev<int>(kEnt); sel = dev<int>(T * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>(T * (size_t) ctx); best = dev<unsigned long long>(T); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         hemb = pin<float>(T * kDim); hlogits = pin<float>(T * 262144); hbest = pin<unsigned long long>(T);
@@ -350,6 +351,12 @@ struct Engine {
             gv(l.in, 0, x, kDim, mq, kMqaRows, T);
             P(6);
             k_kvput<<<T, 128, 0, st>>>(mq, kMqaRows, l.ikn, l.ikb, C, l.K, l.V, l.IK);
+            if (lng) {
+                k_ln<<<T, 256, 0, st>>>(x, l.iqn, l.iqb, xn);
+                gv(l.iq, 0, xn, kDim, iqv, 512, T);
+                k_iscore<<<T * kIdxBlocks, 256, 0, st>>>(iqv, mq, kMqaRows, l.IK, C, isc, ctx);
+                k_topsel<<<T, 1024, 0, st>>>(isc, C, ctx, sel);
+            }
             P(7);
             k_att1v<<<T * kAttBlocks, 256, 0, st>>>(mq, kMqaRows, l.K, l.V, sel, C, part);
             P(8);
@@ -440,7 +447,8 @@ struct Engine {
     }
     void launch(int key, int T) {
         static const bool use = env_int("NC_GRAPH", 1) != 0;
-        auto enq = [&] { if (key >= 100) enqueue_mtp(T); else enqueue_trunk(T); };
+        // key: T, + 100 for the MTP block, + 1000 when a row sees more than kTopAtt keys (the indexer runs)
+        auto enq = [&] { lng = key >= 1000; if (key % 1000 >= 100) enqueue_mtp(T); else enqueue_trunk(T); lng = false; };
         if (!use) { enq(); cudaStreamQuery(st); return; }
         auto& g = graphs[key];
         if (!g) {
@@ -553,7 +561,8 @@ struct Engine {
             }
             for (float& v : score) v *= dyn_decay;
         }
-        launch(T, T);
+        if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
+        launch(T + (pos + T > kTopAtt ? 1000 : 0), T);
         for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
         if (dyn_up && slots) { const auto f0 = Clock::now(); flush(); t_flush += ms_since(f0); }
         finish(); prof_collect();
@@ -563,7 +572,7 @@ struct Engine {
     void mtp_step(const int* tok_next, int T) {
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq;
         put_emb(tok_next, T);
-        launch(100 + T, T);
+        launch(100 + T + (pos + T > kTopAtt ? 1000 : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
     }
@@ -620,6 +629,18 @@ int main(int argc, char** argv) {
     }
     if (df) fclose(df);
     if (mf) fclose(mf);
+    if (getenv("NC_DBG_IDX") && E.pos > kTopAtt) {
+        // the last window's first row, for the last MQA layer of the trunk: inputs, scores and choice of the indexer
+        const int T = (int) ((tok.size() - 1) % (size_t) win) + 1, p0 = E.pos - T, nk = p0 + 1;
+        int lm = -1; for (int b = 0; b < 40; ++b) if (E.L[(size_t) b].mix == '*') lm = b;
+        std::vector<float> iq(512), sc((size_t) nk), mq(kMqaRows); std::vector<int> sl(kTopAtt); std::vector<__half> ik((size_t) nk * 128);
+        CK(cudaMemcpy(iq.data(), E.iqv, 512 * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(sc.data(), E.isc, (size_t) nk * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(mq.data(), E.mq, kMqaRows * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(sl.data(), E.sel, kTopAtt * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ik.data(), E.L[(size_t) lm].IK, (size_t) nk * 256, cudaMemcpyDeviceToHost));
+        FILE* f = fopen("idx.bin", "wb"); fwrite(&nk, 4, 1, f); fwrite(iq.data(), 4, 512, f); fwrite(mq.data() + 4736, 4, 4, f);
+        fwrite(ik.data(), 2, ik.size(), f); fwrite(sc.data(), 4, sc.size(), f); fwrite(sl.data(), 4, sl.size(), f); fclose(f);
+        fprintf(stderr, "indexer dump: layer %d, %d keys\n", lm, nk);
+    }
     fprintf(stderr, "prompt %zu tokens, %.1f tok/s\n", tok.size(), tok.size() / ms_since(t0) * 1e3);
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
     E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0;

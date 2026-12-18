@@ -282,6 +282,100 @@ constexpr int kAttChunk = 32;    // keys per block
 constexpr int kAttPart = 16 * 258;
 constexpr int kTopAtt = 2048;    // the sparse attention's budget: every key up to there
 constexpr int kAttBlocks = kTopAtt / kAttChunk;
+// ---- the sparse attention's indexer (only past kTopAtt keys) ----------------------------------------------------
+/// LayerNorm (eps 1e-6, weight and bias) of x[T][3072].  256 threads per row.
+__global__ void k_ln(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y) {
+    __shared__ float2 s[8];
+    const int t = blockIdx.x, id = threadIdx.x;
+    float v[kDim / 256], a = 0.f, q = 0.f;
+#pragma unroll
+    for (int j = 0; j < kDim / 256; ++j) { v[j] = x[t * kDim + j * 256 + id]; a += v[j]; q += v[j] * v[j]; }
+    a = warp_sum(a); q = warp_sum(q);
+    if ((id & 31) == 0) s[id >> 5] = make_float2(a, q);
+    __syncthreads();
+    a = q = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) a += s[k].x, q += s[k].y;
+    const float mean = a / kDim, r = rsqrtf(fmaxf(q / kDim - mean * mean, 0.f) + 1e-6f);
+#pragma unroll
+    for (int j = 0; j < kDim / 256; ++j) { const int i = j * 256 + id; y[t * kDim + i] = (v[j] - mean) * r * w[i] + b[i]; }
+}
+/// score[t][n] = sum over the 4 heads of w_h relu(iq_h . IK[n]), n < pos + t + 1.  64 blocks per row, one key per thread.
+constexpr int kIdxBlocks = 64;
+__global__ void __launch_bounds__(256) k_iscore(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
+                                                const Ctl* C, float* __restrict__ sc, int ctx) {
+    const int t = blockIdx.x / kIdxBlocks, b = blockIdx.x % kIdxBlocks, nk = C->pos + t + 1;
+    if (nk <= kTopAtt) return;
+    __shared__ float q[512], w[4];
+    for (int i = threadIdx.x; i < 512; i += 256) q[i] = iq[t * 512 + i];
+    if (threadIdx.x < 4) w[threadIdx.x] = mq[(size_t) t * ldr + 4736 + threadIdx.x] * 0.044194173824159216f;   // 1 / sqrt(512)
+    __syncthreads();
+    for (int n = b * 256 + threadIdx.x; n < nk; n += kIdxBlocks * 256) {
+        const __half2* k = (const __half2*) (IK + (size_t) n * 128);
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 8
+        for (int i = 0; i < 64; ++i) {
+            const float2 x = __half22float2(__ldg(k + i));
+#pragma unroll
+            for (int h = 0; h < 4; ++h) d[h] = fmaf(x.x, q[h * 128 + 2 * i], fmaf(x.y, q[h * 128 + 2 * i + 1], d[h]));
+        }
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) s = fmaf(w[h], fmaxf(d[h], 0.f), s);
+        sc[(size_t) t * ctx + n] = s;
+    }
+}
+/// The kTopAtt best keys of each row, exactly: a radix select over the order-preserving bits (12 + 12 + 8), then one
+/// pass that takes everything above the threshold and as many ties as are needed.  One block of 1024 threads per row.
+__device__ __forceinline__ uint32_t ord_key(float f) { const uint32_t u = __float_as_uint(f); return u & 0x80000000u ? ~u : u | 0x80000000u; }
+__global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, const Ctl* C, int ctx, int* __restrict__ sels) {
+    const int t = blockIdx.x, nk = C->pos + t + 1, id = threadIdx.x;
+    if (nk <= kTopAtt) return;
+    const float* s = sc + (size_t) t * ctx;
+    int* sel = sels + (size_t) t * kTopAtt;
+    __shared__ int hist[4096];
+    __shared__ uint32_t prefix, mask;
+    __shared__ int need, cnt, eq;
+    if (id == 0) { prefix = 0; mask = 0; need = kTopAtt; cnt = 0; eq = 0; }
+    const int shifts[3] = {20, 8, 0}, bins[3] = {4096, 4096, 256};
+    for (int p = 0; p < 3; ++p) {
+        for (int i = id; i < bins[p]; i += 1024) hist[i] = 0;
+        __syncthreads();
+        const uint32_t pf = prefix, mk = mask;
+        for (int n = id; n < nk; n += 1024) {
+            const uint32_t u = ord_key(s[n]);
+            if ((u & mk) == pf) atomicAdd(&hist[(u >> shifts[p]) & (bins[p] - 1)], 1);
+        }
+        __syncthreads();
+        if (id < 32) {
+            // the warp walks the bins from the top in slices of 32: a prefix sum per slice, then the slice that crosses `need`
+            int base = 0;
+            for (int hi = bins[p]; hi > 0; hi -= 32) {
+                const int b = hi - 1 - id, c = hist[b];
+                int incl = c;
+#pragma unroll
+                for (int d = 1; d < 32; d <<= 1) { const int o = __shfl_up_sync(0xffffffffu, incl, d); if (id >= d) incl += o; }
+                const int tot = __shfl_sync(0xffffffffu, incl, 31);
+                if (base + tot >= need) {
+                    const unsigned m = __ballot_sync(0xffffffffu, base + incl >= need);
+                    const int lane = __ffs(m) - 1, bin = hi - 1 - lane;
+                    const int before = __shfl_sync(0xffffffffu, incl - c, lane);
+                    if (id == 0) { need -= base + before; prefix |= (uint32_t) bin << shifts[p]; mask |= (uint32_t) (bins[p] - 1) << shifts[p]; }
+                    break;
+                }
+                base += tot;
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int nd = need;
+    for (int n = id; n < nk; n += 1024) {
+        const uint32_t u = ord_key(s[n]);
+        if (u > thr) sel[atomicAdd(&cnt, 1)] = n;
+        else if (u == thr && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = n;
+    }
+}
 /// One block: 64 keys for the 16 query heads (8 warps, 2 heads each).  part: [chunk][head][max, sum, sum p v]
 __global__ void k_att1(const float* __restrict__ qr, int ldr, const __half* __restrict__ K, const __half* __restrict__ V, const int* __restrict__ sels,
                        const Ctl* C, float* __restrict__ parts) {
