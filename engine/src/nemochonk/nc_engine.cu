@@ -109,6 +109,8 @@ __global__ void k_put64(const unsigned long long* d, unsigned long long* h, int 
     if (threadIdx.x < n) *(volatile unsigned long long*) (h + threadIdx.x) = d[threadIdx.x];
     __threadfence_system();
 }
+#include "nc_q3sim.inc"
+
 struct Engine {
     float* dbg = nullptr;
     float* tap = nullptr; int tap_b = -1;   // NC_DBG_BLOCK
@@ -269,6 +271,7 @@ struct Engine {
         fprintf(stderr, "dense weights %.2f GiB in VRAM (%.1f s)\n", dense_bytes / 1073741824.0, ms_since(t0) / 1e3);
         ex.join();
         fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
+        if (const char* q = getenv("NC_Q3SIM")) q3sim(experts, q);
         cpu.reset(new CpuPool(env_int("NC_THREADS", 0)));
         if (const char* s = getenv("NC_SKIP")) {   // NC_SKIP=threshold[,max per token[,renorm]] e.g. 0.15,2,1
             skip_thr = (float) atof(s); skip_max = kTopK; int mx = 0, rn = 0;
@@ -684,19 +687,25 @@ struct Engine {
 
 
 #include "nc_serve.inc"
+#include "nc_probe.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp; int n = 64, ctx = 4096, win = 4; bool srv = false;
+    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = 4; bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
         if (a == "--pack") dir = v(); else if (a == "--ids") ids = v(); else if (a == "--dump") dump = v(); else if (a == "--dump-mtp") dump_mtp = v(); else if (a == "--serve") srv = true;
+        else if (a == "--probe-gen") pgen = v(); else if (a == "--probe-follow") pfol = v();
         else if (a == "--n") n = atoi(v().c_str()); else if (a == "--ctx") ctx = atoi(v().c_str()); else if (a == "--win") win = atoi(v().c_str());
         else die("unknown option " + a);
     }
     static Engine E; E.ctx = ctx; E.load(dir);
     if (srv) { const int rc = serve(E, win); fflush(stdout); fflush(stderr); _exit(rc); }
+    if (!pgen.empty() || !pfol.empty()) {
+        const int rc = pgen.empty() ? probe_follow(E, pfol, win) : probe_gen(E, pgen, n, win);
+        fflush(stdout); fflush(stderr); _exit(rc);
+    }
     FILE* bf = getenv("NC_DUMP_BLOCKS") ? fopen(getenv("NC_DUMP_BLOCKS"), "wb") : nullptr;
     std::vector<float> hb((size_t) 40 * kMaxT * kDim);
     if (bf) E.dbg = E.dev<float>(hb.size());
