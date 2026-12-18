@@ -881,6 +881,9 @@ __global__ void k_exp2(const uint8_t* __restrict__ pool, const int* __restrict__
 /// Shared experts across the window's tokens: one block group per distinct expert (the first entry that names it), its
 /// weights read and decoded once for the n <= kGrp tokens that chose it.  x: [kGrp][ldx], y[j] for token j of the list.
 constexpr int kGrp = 8;
+#ifndef EXP_UNROLL
+#define EXP_UNROLL 1
+#endif
 template <int N>
 __device__ __forceinline__ void exp_rowsN(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const float* x, int ldx,
                                           float (&y)[kGrp]) {
@@ -888,6 +891,7 @@ __device__ __forceinline__ void exp_rowsN(const uint8_t* codes, const uint8_t* s
     const uint8_t* s = sc + (size_t) (row >> 4) * CB * 16 + (row & 15) + b0 * 16;
 #pragma unroll
     for (int j = 0; j < kGrp; ++j) y[j] = 0.f;
+#pragma unroll EXP_UNROLL
     for (int b = b0; b < b1; ++b, c += 64, s += 16) {
         float a[N];
 #pragma unroll
@@ -997,6 +1001,112 @@ __global__ void k_exp2m(const uint8_t* __restrict__ pool, const int* __restrict_
     float y[kGrp];
     exp_rows(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, x - part * nb * 32, m, n, y);
     for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * kDown * ent_w[ents[j]]);
+}
+/// Version 4 of the expert kernels (NC_EXP=4): integer dot products.  The MXFP4 codes become int8 (twice the e2m1
+/// value: 0 1 2 3 4 6 8 12 and negatives) by byte permutes, the input is int8 with one scale per block of 32, and dp4a
+/// sums 4 products at a time: about 4x fewer instructions than decoding each code to a float.
+__device__ __forceinline__ int2 mx4_int8(uint32_t q4) {
+    // the 16 values, 4 per word: {0,1,2,3} {4,6,8,12} {0,-1,-2,-3} {-4,-6,-8,-12}
+    const uint32_t t0 = 0x03020100u, t1 = 0x0c080604u, t2 = 0xfdfeff00u, t3 = 0xf4f8fafcu;
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    uint32_t tmp[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t sh = 16 * i;
+        const uint32_t lo = __byte_perm(t0, t1, q4 >> sh), hi = __byte_perm(t2, t3, q4 >> sh);
+        tmp[i] = __byte_perm(lo, hi, sel >> sh);
+    }
+    // even nibbles (the low nibble of each byte) first, then the odd ones
+    return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420), (int) __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+/// x[n] (floats) -> q (int8, 4 per word) and d[n / 32] (scales); nthreads threads, one word each.
+__device__ __forceinline__ void quant_x8(const float* __restrict__ x, int n, int* __restrict__ q, float* __restrict__ d, int nthreads) {
+    for (int w = threadIdx.x; w < n / 4; w += nthreads) {
+        const float4 v = *(const float4*) (x + 4 * w);
+        float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1)); m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2)); m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+        const float dd = m / 127.f, id = m > 0.f ? 127.f / m : 0.f;
+        const int a = __float2int_rn(v.x * id), b = __float2int_rn(v.y * id), c = __float2int_rn(v.z * id), e = __float2int_rn(v.w * id);
+        q[w] = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((e & 0xff) << 24);
+        if ((w & 7) == 0) d[w >> 3] = dd;
+    }
+}
+/// One row's blocks [b0, b1) for N inputs: xq (int8 words, ldq words per input, from block 0), xd (scales, ldd per input).
+template <int N>
+__device__ __forceinline__ void exp_rowsQ(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const int* xq, int ldq,
+                                          const float* xd, int ldd, float (&y)[kGrp]) {
+    const uint32_t* c = (const uint32_t*) (codes + (size_t) (row >> 4) * CB * 256) + (row & 15) + b0 * 64;
+    const uint8_t* s = sc + (size_t) (row >> 4) * CB * 16 + (row & 15) + b0 * 16;
+#pragma unroll
+    for (int j = 0; j < kGrp; ++j) y[j] = 0.f;
+    for (int b = b0; b < b1; ++b, c += 64, s += 16) {
+        int a[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) a[j] = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v = mx4_int8(c[16 * k]);
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                const int2 xx = *(const int2*) (xq + j * ldq + b * 8 + 2 * k);
+                a[j] = __dp4a(v.x, xx.x, __dp4a(v.y, xx.y, a[j]));
+            }
+        }
+        const float sv = __uint_as_float((uint32_t) *s << 23) * 0.5f;
+#pragma unroll
+        for (int j = 0; j < N; ++j) y[j] = fmaf((float) a[j], sv * xd[j * ldd + b], y[j]);
+    }
+}
+__device__ __forceinline__ void exp_rowsQn(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const int* xq, int ldq,
+                                           const float* xd, int ldd, int n, float (&y)[kGrp]) {
+    switch (n) {
+        case 1: exp_rowsQ<1>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+        case 2: exp_rowsQ<2>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+        case 3: exp_rowsQ<3>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+        case 4: exp_rowsQ<4>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+        case 5: case 6: exp_rowsQ<6>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+        default: exp_rowsQ<8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+    }
+}
+template <int G>
+__global__ void __launch_bounds__(256) k_exp1q(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h,
+                                               const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr) {
+    const int e = blockIdx.x / 16, ne = gridDim.x / 16;
+    int ents[kGrp];
+    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
+    if (!n) return;
+    __shared__ int xq[G * kLat / 4];
+    __shared__ float xd[G * kLat / 32];
+    for (int j = 0; j < n; ++j) {
+        // 192 words per input: threads 0-191 (whole warps: the shuffles stay inside groups of 8)
+        if (threadIdx.x < kLat / 4) quant_x8(rt + (size_t) (ents[j] / kTopK) * 1280 + 512, kLat, xq + j * (kLat / 4), xd + j * (kLat / 32), kLat / 4);
+    }
+    __syncthreads();
+    const int row = (blockIdx.x % 16) * 256 + threadIdx.x;
+    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]);
+    float y[kGrp];
+    exp_rowsQn(p, p + kW1Codes, 24, row, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y);
+    for (int j = 0; j < n; ++j) h[(size_t) ents[j] * kHid + row] = crelu2(y[j]);
+}
+template <int G>
+__global__ void __launch_bounds__(256) k_exp2q(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
+                                               const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0,
+                                               const int* grp_n = nullptr, const int* grp_e = nullptr) {
+    const int per = 3 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
+    int ents[kGrp];
+    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
+    if (!n) return;
+    constexpr int m = kHid / kE2Parts, nb = m / 32;
+    __shared__ int xq[G * m / 4];
+    __shared__ float xd[G * nb];
+    const int part = z / 3, row = (z % 3) * 256 + threadIdx.x;
+    for (int j = 0; j < n; ++j) quant_x8(h + (size_t) ents[j] * kHid + part * m, m, xq + j * (m / 4), xd + j * nb, 256);
+    __syncthreads();
+    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]) + kRec / 2;
+    float y[kGrp];
+    // the blocks of this part: xq / xd start at the part's first block
+    exp_rowsQn(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y);
+    for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * ent_w[ents[j]]);
 }
 /// Version 2 of the expert kernels: one warp per group of 16 rows, each lane reads 16 bytes of codes per step.
 /// Lane q holds rows r0..r0+3 (r0 = 4 (q & 3)), columns kk*8..kk*8+7 (kk = (q >> 2) & 3) of column block 2 it + (q >> 4).

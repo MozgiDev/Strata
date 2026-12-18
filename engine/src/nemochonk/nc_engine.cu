@@ -492,7 +492,7 @@ struct Engine {
         gv(l.w1, kActReluSq, xf, kDim, h1, 12288, T); gv(l.w2, 0, h1, 12288, sh, kDim, T);
         if (slots || zc_n) {
             P(14);
-            static const int ev = env_int("NC_EXP", 3);
+            static const int ev = env_int("NC_EXP", 4);
             if (ev == 3) {
                 if (T <= 4) {   // short windows: groups of 4 (less shared memory, more blocks per SM)
                     k_exp1m<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
@@ -501,6 +501,15 @@ struct Engine {
                     k_groups<<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
                     k_exp1m<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
                     k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                }
+            } else if (ev == 4) {
+                if (T <= 4) {
+                    k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
+                    k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
+                } else {
+                    k_groups<<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_exp1q<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
+                    k_exp2q<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
             } else if (ev == 1) {
                 k_exp1<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att);
@@ -755,6 +764,8 @@ struct Engine {
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
     void step(const int* tok, int T) {
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = commit; up_at_step = n_up;
+        static const int nocpu2 = env_int("NC_NOCPU", 0);   // 2: timing test, the card never waits for the host
+        if (nocpu2 == 2) for (int m = 0; m < n_moe; ++m) HI[m].seq = seq;
         head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok, T);
         if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
