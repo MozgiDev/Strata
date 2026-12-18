@@ -58,23 +58,32 @@ class Engine:
         self.lock = threading.Lock()
 
     def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop) -> dict:
-        """Runs one request; on_token(id) per token.  Returns the DONE fields."""
+        """Runs one request; on_token(id) per token.  Returns the DONE fields.
+        If on_token raises (the client went away), the engine is told to STOP and its output is read up to DONE before
+        the exception goes on: the next request must not receive this one's tokens."""
         keys = " ".join(f"{k}={v}" for k, v in sampling.items() if v is not None)
         self.p.stdin.write(f"GEN {max_new} {keys} {','.join(map(str, ids))}\n".replace("  ", " "))
         self.p.stdin.flush()
-        stopped = False
+        stopped, err = False, None
         while True:
             line = self.p.stdout.readline()
             if not line:
                 raise RuntimeError("the engine ended during a request")
             line = line.rstrip("\n")
             if line.startswith("T "):
-                on_token(int(line[2:]))
-                if not stopped and should_stop():
+                if err is None:
+                    try:
+                        on_token(int(line[2:]))
+                    except Exception as e:
+                        err = e
+                if not stopped and (err is not None or should_stop()):
                     stopped = True
                     self.p.stdin.write("STOP\n")
                     self.p.stdin.flush()
             elif line.startswith("DONE"):
+                if err is not None:
+                    log("client gone: the engine stopped after", line.split()[1], "tokens")
+                    raise err
                 f = line.split()
                 return {"produced": int(f[1]), "prompt": int(f[2]), "prompt_ms": float(f[3]), "gen_ms": float(f[4]), "finish": f[5]}
             elif line.startswith("ERR"):
@@ -359,7 +368,7 @@ def make_handler(svc: Service):
                     piece({"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]})
                 piece({}, finish_of(rep, done), {"usage": usage_of(done)})
                 chunk("[DONE]")
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
             except Exception as e:
                 try:
