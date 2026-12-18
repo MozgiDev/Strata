@@ -131,6 +131,65 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2(const uint32_t* __restrict
 #pragma unroll
         for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
 }
+/// Version 3, for x too large for shared memory (T * cols > 12288 floats, e.g. the dense FFN's w2 at T >= 2): x is staged
+/// in chunks of 12288 / T columns; within each chunk the KS warps of a row group split the columns as in version 2.
+template <int B, int T, int ACT, int KS>
+__global__ void __launch_bounds__(kGvThreads) k_gemv3(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
+    extern __shared__ float4 sx[];
+    constexpr int CW = 12288 / T / 64;   // superblocks per chunk
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS;
+    const bool ok = g * 32 < rows;
+    float a[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) a[t] = 0.f;
+    for (int c0 = 0; c0 < nsb; c0 += CW) {
+        const int cn = min(CW, nsb - c0), q = cn * 16;   // float4 per token row of the chunk
+        __syncthreads();
+        for (int i = tid; i < T * q; i += kGvThreads) {
+            const int t = i / q;
+            sx[i] = *(const float4*) (x + t * ldx + c0 * 64 + (i - t * q) * 4);
+        }
+        __syncthreads();
+        const int s0 = cn * k / KS, s1 = cn * (k + 1) / KS;
+        if (ok && s1 > s0) {
+            float b[T];
+            gemv_rows<B, T>(W + ((size_t) g * nsb + c0 + s0) * sb_words(B) * 32 + lane, (const float*) sx + 64 * s0, cn * 64, s1 - s0, b);
+#pragma unroll
+            for (int t = 0; t < T; ++t) a[t] += b[t];
+        }
+    }
+    if (KS > 1) {
+        float* red = (float*) sx;
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) red[(wp * T + t) * 32 + lane] = a[t];
+        __syncthreads();
+        if (k != 0) return;
+#pragma unroll
+        for (int j = 1; j < KS; ++j)
+#pragma unroll
+            for (int t = 0; t < T; ++t) a[t] += red[((wp + j) * T + t) * 32 + lane];
+    }
+    const int row = g * 32 + lane;
+    if (ok && row < rows)
+#pragma unroll
+        for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
+}
+template <int B, int T, int ACT>
+inline void gemv3_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, cudaStream_t st) {
+    const int groups = (rows + 31) / 32;
+    int ks = 1;
+    while (ks < 8 && groups * ks < 1536) ks *= 2;
+    const int blocks = (groups + 8 / ks - 1) / (8 / ks);
+    const size_t sh = (size_t) 12288 * 4;
+    switch (ks) {
+        case 1: k_gemv3<B, T, ACT, 1><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 2: k_gemv3<B, T, ACT, 2><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 4: k_gemv3<B, T, ACT, 4><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        default: k_gemv3<B, T, ACT, 8><<<blocks, kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+    }
+}
 template <int B, int T, int ACT, bool SH>
 inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
@@ -149,7 +208,9 @@ template <int B, int T, int ACT>
 inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, cudaStream_t st) {
     static const int v = getenv("NC_GV1") ? 1 : 2;
     if (v == 2) {
+        static const bool v3 = !getenv("NC_GV3_OFF");
         if (T * cols <= 12288) gemv2_launch<B, T, ACT, true>(W, x, ldx, y, ldy, rows, cols, st);
+        else if (v3) gemv3_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, st);
         else gemv2_launch<B, T, ACT, false>(W, x, ldx, y, ldy, rows, cols, st);
         return;
     }
