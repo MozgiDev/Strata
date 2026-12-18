@@ -16,7 +16,7 @@ constexpr float kEps = 1e-5f;
 struct Ctl {
     int pos, spos;      // first position of the window; first position not yet in the recurrent states
     uint32_t seq;
-    int pad;
+    float lthr;         // sampling: a candidate's logit is at least the best one's + lthr (temperature * ln min_p)
 };
 
 /// What a MoE layer tells the host (mapped memory, written by the GPU), and the host's answer.
@@ -784,6 +784,32 @@ __global__ void k_moe_fin(const float* __restrict__ acc, const HostIn* I, const 
     a = rsqrtf(a / kLat + kEps);
 #pragma unroll
     for (int j = 0; j < 3; ++j) z[t * kLat + j * 256 + id] = v[j] * a * n[j * 256 + id];
+}
+/// Sampling candidates: every token whose logit is at least the row's best + C->lthr, into page-locked host memory
+/// (at most kCand per row; the count may pass kCand, the host then keeps the first kCand).
+constexpr int kCand = 8192;
+struct HostCand {
+    int n[kMaxT];
+    int pad[16 - kMaxT];
+    int id[kMaxT][kCand];
+    float lg[kMaxT][kCand];
+};
+__global__ void k_cand(const float* __restrict__ y, int ldy, int V, const unsigned long long* __restrict__ best, const Ctl* C, int* __restrict__ cnt,
+                       HostCand* H) {
+    const int nb = V / 8192, t = blockIdx.x / nb, b = blockIdx.x % nb;
+    const uint32_t k = (uint32_t) (best[t] >> 32);
+    const float mx = __uint_as_float(k & 0x80000000u ? k & 0x7fffffffu : ~k), thr = mx + C->lthr;
+    for (int i = threadIdx.x; i < 8192; i += 256) {
+        const float v = y[(size_t) t * ldy + b * 8192 + i];
+        if (v >= thr) {
+            const int j = atomicAdd(cnt + t, 1);
+            if (j < kCand) { H->id[t][j] = b * 8192 + i; H->lg[t][j] = v; }
+        }
+    }
+}
+__global__ void k_cand_n(int* cnt, HostCand* H, int T) {
+    if (threadIdx.x < T) { H->n[threadIdx.x] = cnt[threadIdx.x]; cnt[threadIdx.x] = 0; }
+    __threadfence_system();
 }
 /// The best token of each row: two stages in one kernel through an atomic max on (logit, ~id).
 __device__ __forceinline__ uint64_t arg_key(float v, uint32_t i) {

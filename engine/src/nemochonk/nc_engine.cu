@@ -20,6 +20,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <condition_variable>
+#include <deque>
+#include <iostream>
+#include <mutex>
+#include <random>
 #include <immintrin.h>
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -117,7 +122,7 @@ struct Engine {
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
     float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin;
-    int *ent_slot, *sel;
+    int *ent_slot, *sel, *cand_cnt = nullptr; HostCand* HC = nullptr;
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
     Ctl *C, *hC;
@@ -134,6 +139,7 @@ struct Engine {
     std::unique_ptr<CpuPool> cpu;
     uint32_t seq = 0;
     int pos = 0, spos = 0;
+    float lthr = 0.f;   // sampling candidates: logit >= best + lthr
     std::map<int, cudaGraphExec_t> graphs;
     std::vector<float> prof_out;
     FILE* trace = nullptr;         // NC_TRACE_OUT: per token, 28 layers x 10 experts as int16   // NC_PROFILE_OUT: how often each expert was chosen, [29][512] floats
@@ -246,6 +252,7 @@ struct Engine {
         up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>(T * 262144);
         mq = dev<float>(T * kMqaRows); part = dev<float>(T * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
         ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw);
+        cand_cnt = dev<int>(T); HC = pin<HostCand>(1);
         ent_slot = dev<int>(kEnt); sel = dev<int>(T * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>(T * (size_t) ctx); best = dev<unsigned long long>(T); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
@@ -428,6 +435,10 @@ struct Engine {
         k_zero64<<<1, 32, 0, st>>>(best, kMaxT);
         P(20);
         k_argmax<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best);
+        if (!draft) {
+            k_cand<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best, C, cand_cnt, HC);
+            k_cand_n<<<1, 32, 0, st>>>(cand_cnt, HC, T);
+        }
         k_put64<<<1, 32, 0, st>>>(best, hbest, T);
         P(21);
     }
@@ -547,7 +558,7 @@ struct Engine {
     }
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
     void step(const int* tok, int T) {
-        hC->pos = pos; hC->spos = spos; hC->seq = ++seq;
+        hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr;
         put_emb(tok, T);
         if (dyn_up && slots) {
             // the last step's copies end before this step routes; the scores fade once per step
@@ -578,18 +589,22 @@ struct Engine {
     }
     int best_of(int t) const { return (int) (0xffffffffu - (uint32_t) hbest[t]); }
 };
+
+
+#include "nc_serve.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp; int n = 64, ctx = 4096, win = 4;
+    std::string dir, ids, dump, dump_mtp; int n = 64, ctx = 4096, win = 4; bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
-        if (a == "--pack") dir = v(); else if (a == "--ids") ids = v(); else if (a == "--dump") dump = v(); else if (a == "--dump-mtp") dump_mtp = v();
+        if (a == "--pack") dir = v(); else if (a == "--ids") ids = v(); else if (a == "--dump") dump = v(); else if (a == "--dump-mtp") dump_mtp = v(); else if (a == "--serve") srv = true;
         else if (a == "--n") n = atoi(v().c_str()); else if (a == "--ctx") ctx = atoi(v().c_str()); else if (a == "--win") win = atoi(v().c_str());
         else die("unknown option " + a);
     }
     static Engine E; E.ctx = ctx; E.load(dir);
+    if (srv) { const int rc = serve(E, win); fflush(stdout); fflush(stderr); _exit(rc); }
     FILE* bf = getenv("NC_DUMP_BLOCKS") ? fopen(getenv("NC_DUMP_BLOCKS"), "wb") : nullptr;
     std::vector<float> hb((size_t) 40 * kMaxT * kDim);
     if (bf) E.dbg = E.dev<float>(hb.size());

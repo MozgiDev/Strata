@@ -1,0 +1,399 @@
+"""nc_server.py - a small OpenAI-compatible server for NemoChonk-Nano (Mistral 5 Nano preview) on the nemochonk engine.
+
+It starts the engine (strata-nc.exe --serve) and speaks its line protocol (GEN <max_new> key=value ... <ids> -> T <id> /
+DONE ...).  Prompts are built and tokenized by Mistral's own `mistral-common` (tekken.json, v15, with reasoning_effort
+low / high / max); the reply's tokens are split into reasoning ([THINK] .. [/THINK]), text and tool calls.
+
+    python nc_server.py --config strata-nemochonk-nano.json [--port 8080]
+
+Config (JSON): exe, model (the pack folder), tokenizer (tekken.json), max_context, engine_args (list), env (dict),
+lib_dirs (list), model_name, reasoning_effort ("low" | "high" | "max", the default when a request names none),
+temperature (default 1.0), min_p (default 0.005), host, port, log.
+One request at a time (the engine holds one conversation).  Endpoints: /health, /v1/models, /v1/chat/completions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), "[nc]", *a, file=sys.stderr, flush=True)
+
+
+class Engine:
+    def __init__(self, cfg: dict):
+        env = dict(os.environ)
+        env.update({k: str(v) for k, v in (cfg.get("env") or {}).items()})
+        for d in cfg.get("lib_dirs") or []:
+            env["PATH"] = d + os.pathsep + env.get("PATH", "")
+        cmd = [cfg["exe"], "--pack", cfg["model"], "--serve", "--ctx", str(cfg.get("max_context", 32768))]
+        cmd += [str(x) for x in cfg.get("engine_args") or []]
+        self.log = open(cfg["log"], "ab") if cfg.get("log") else None
+        log("starting the engine:", " ".join(cmd))
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log or subprocess.DEVNULL,
+                                  env=env, text=True, encoding="utf-8", bufsize=1)
+        self.ctx = 0
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError("the engine ended before READY (see its log)")
+            if line.startswith("READY"):
+                self.ctx = int(line.split()[1])
+                break
+        log("engine ready, context", self.ctx)
+        self.lock = threading.Lock()
+
+    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop) -> dict:
+        """Runs one request; on_token(id) per token.  Returns the DONE fields."""
+        keys = " ".join(f"{k}={v}" for k, v in sampling.items() if v is not None)
+        self.p.stdin.write(f"GEN {max_new} {keys} {','.join(map(str, ids))}\n".replace("  ", " "))
+        self.p.stdin.flush()
+        stopped = False
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError("the engine ended during a request")
+            line = line.rstrip("\n")
+            if line.startswith("T "):
+                on_token(int(line[2:]))
+                if not stopped and should_stop():
+                    stopped = True
+                    self.p.stdin.write("STOP\n")
+                    self.p.stdin.flush()
+            elif line.startswith("DONE"):
+                f = line.split()
+                return {"produced": int(f[1]), "prompt": int(f[2]), "prompt_ms": float(f[3]), "gen_ms": float(f[4]), "finish": f[5]}
+            elif line.startswith("ERR"):
+                raise ValueError(line[4:])
+            # PP (prompt progress), INFO: ignored
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=20)
+        except Exception:
+            self.p.kill()
+
+
+class Reply:
+    """The reply's tokens split into reasoning, text and tool calls, decoded incrementally."""
+
+    def __init__(self, tk):
+        self.tk = tk
+        self.THINK, self.ETHINK = tk.get_special_token("[THINK]"), tk.get_special_token("[/THINK]")
+        self.TOOL, self.ARGS, self.CALLID = (tk.get_special_token(s) for s in ("[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"))
+        self.mode = "text"
+        self.seg: list[int] = []        # ids of the current text / reasoning segment
+        self.sent = 0                   # characters of the segment already emitted
+        self.text, self.reasoning = "", ""
+        self.calls: list[list[int]] = []
+
+    def _flush(self, final=False) -> str:
+        s = self.tk.decode(self.seg) if self.seg else ""
+        if not final:
+            while s.endswith("�"):   # an unfinished UTF-8 sequence: wait for its last bytes
+                s = s[:-1]
+        out = s[self.sent:]
+        self.sent = len(s)
+        return out
+
+    def feed(self, t: int) -> tuple[str, str]:
+        """One token -> (kind, text delta); kind is 'text', 'reasoning' or '' (nothing to show)."""
+        if self.mode == "tool":
+            if t == self.TOOL:
+                self.calls.append([])
+            else:
+                self.calls[-1].append(t)
+            return "", ""
+        if t in (self.THINK, self.ETHINK, self.TOOL):
+            kind, d = self.mode, self._flush(final=True)
+            self._add(kind, d)
+            self.seg, self.sent = [], 0
+            if t == self.TOOL:
+                self.mode = "tool"
+                self.calls.append([])
+            else:
+                self.mode = "reasoning" if t == self.THINK else "text"
+            return (kind, d) if d else ("", "")
+        if self.tk.is_special(t):
+            return "", ""
+        self.seg.append(t)
+        d = self._flush()
+        self._add(self.mode, d)
+        return (self.mode, d) if d else ("", "")
+
+    def _add(self, kind: str, d: str):
+        if kind == "reasoning":
+            self.reasoning += d
+        else:
+            self.text += d
+
+    def finish(self) -> tuple[str, str]:
+        if self.mode == "tool":
+            return "", ""
+        kind, d = self.mode, self._flush(final=True)
+        self._add(kind, d)
+        return (kind, d) if d else ("", "")
+
+    def tool_calls(self) -> list[dict]:
+        out = []
+        for ids in self.calls:
+            name_ids, arg_ids, cur = [], [], "name"
+            for t in ids:
+                if t == self.ARGS:
+                    cur = "args"
+                elif t == self.CALLID:
+                    cur = "id"
+                elif self.tk.is_special(t):
+                    continue
+                elif cur == "name":
+                    name_ids.append(t)
+                elif cur == "args":
+                    arg_ids.append(t)
+            name, args = self.tk.decode(name_ids).strip(), self.tk.decode(arg_ids).strip()
+            if not name:
+                continue
+            out.append({"id": "call_" + uuid.uuid4().hex[:9], "type": "function", "function": {"name": name, "arguments": args or "{}"}})
+        return out
+
+
+def text_of(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for c in content:
+        if isinstance(c, dict) and c.get("type") == "text":
+            parts.append(c.get("text", ""))
+        elif isinstance(c, dict) and c.get("type") in ("image_url", "input_image"):
+            raise ValueError("pictures are not supported by this server yet")
+    return "\n".join(parts)
+
+
+def build_request(req: dict, default_effort: str) -> ChatCompletionRequest:
+    msgs = []
+    for m in req.get("messages") or []:
+        role = m.get("role")
+        if role in ("system", "developer"):
+            msgs.append(SystemMessage(content=text_of(m.get("content"))))
+        elif role == "user":
+            msgs.append(UserMessage(content=text_of(m.get("content"))))
+        elif role == "assistant":
+            calls = []
+            for c in m.get("tool_calls") or []:
+                f = c.get("function") or {}
+                args = f.get("arguments", "{}")
+                calls.append(ToolCall(id=str(c.get("id") or "")[-9:].rjust(9, "0"), function=FunctionCall(name=f.get("name", ""), arguments=args if isinstance(args, str) else json.dumps(args))))
+            txt = text_of(m.get("content"))
+            msgs.append(AssistantMessage(content=txt if txt else None, tool_calls=calls or None))
+        elif role == "tool":
+            msgs.append(ToolMessage(content=text_of(m.get("content")), tool_call_id=str(m.get("tool_call_id") or "")[-9:].rjust(9, "0")))
+        else:
+            raise ValueError(f"unknown role {role!r}")
+    tools = []
+    for t in req.get("tools") or []:
+        f = t.get("function") or {}
+        tools.append(Tool(function=Function(name=f.get("name", ""), description=f.get("description", "") or "", parameters=f.get("parameters") or {"type": "object", "properties": {}})))
+    eff = str(req.get("reasoning_effort") or default_effort).lower()
+    eff = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(eff, "high")
+    return ChatCompletionRequest(messages=msgs, tools=tools or None, reasoning_effort=eff)
+
+
+class Service:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.tok = MistralTokenizer.from_file(cfg["tokenizer"])
+        self.tk = self.tok.instruct_tokenizer.tokenizer
+        self.engine = Engine(cfg)
+        self.model = cfg.get("model_name", "nemochonk-nano")
+        self.effort = cfg.get("reasoning_effort", "high")
+
+    def run(self, req: dict, emit):
+        """emit(kind, delta) for 'text' / 'reasoning'; returns (reply, done fields)."""
+        enc = self.tok.encode_chat_completion(build_request(req, self.effort))
+        ids = list(enc.tokens)
+        max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 8192)
+        max_new = max(1, min(max_new, self.engine.ctx - len(ids) - 1))
+        if len(ids) + 1 >= self.engine.ctx:
+            raise ValueError(f"the prompt ({len(ids)} tokens) does not fit the context ({self.engine.ctx})")
+        temp = req.get("temperature")
+        # Mistral's advice for this model: temperature 1.0, top_p 1.0, min_p 0.005
+        minp = req.get("min_p")
+        samp = {"temperature": float(self.cfg.get("temperature", 1.0)) if temp is None else float(temp), "top_p": req.get("top_p"),
+                "top_k": req.get("top_k"), "min_p": float(self.cfg.get("min_p", 0.005)) if minp is None else float(minp), "seed": req.get("seed")}
+        rep = Reply(self.tk)
+        stops = req.get("stop") or []
+        stops = [stops] if isinstance(stops, str) else list(stops)
+        state = {"stop": False}
+
+        def on_token(t):
+            kind, d = rep.feed(t)
+            if d:
+                emit(kind, d)
+            if stops and any(s and s in rep.text for s in stops):
+                state["stop"] = True
+
+        with self.engine.lock:
+            t0 = time.time()
+            done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"])
+        kind, d = rep.finish()
+        if d:
+            emit(kind, d)
+        done["wall_s"] = time.time() - t0
+        log(f"done: prompt {done['prompt']} tok in {done['prompt_ms']:.0f} ms, {done['produced']} generated in {done['gen_ms']:.0f} ms"
+            f" ({1000 * done['produced'] / max(done['gen_ms'], 1e-3):.1f} tok/s), finish {done['finish']}")
+        return rep, done
+
+
+def make_handler(svc: Service):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code, obj):
+            b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path.startswith("/health"):
+                self._json(200, {"status": "ok"})
+            elif self.path.startswith("/v1/models"):
+                self._json(200, {"object": "list", "data": [{"id": svc.model, "object": "model", "owned_by": "local",
+                                                              "context_length": svc.engine.ctx, "max_model_len": svc.engine.ctx}]})
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def do_POST(self):
+            if not self.path.startswith("/v1/chat/completions"):
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            try:
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except Exception as e:
+                self._json(400, {"error": {"message": f"bad JSON: {e}"}})
+                return
+            rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+            stream = bool(req.get("stream"))
+
+            def finish_of(rep, done):
+                return "tool_calls" if rep.calls else ("length" if done["finish"] == "length" else "stop")
+
+            def usage_of(done):
+                return {"prompt_tokens": done["prompt"], "completion_tokens": done["produced"], "total_tokens": done["prompt"] + done["produced"]}
+
+            if not stream:
+                try:
+                    rep, done = svc.run(req, lambda k, d: None)
+                except ValueError as e:
+                    self._json(400, {"error": {"message": str(e)}})
+                    return
+                except Exception as e:
+                    self._json(500, {"error": {"message": str(e)}})
+                    return
+                msg = {"role": "assistant", "content": rep.text or None}
+                if rep.reasoning:
+                    msg["reasoning_content"] = rep.reasoning
+                calls = rep.tool_calls()
+                if calls:
+                    msg["tool_calls"] = calls
+                self._json(200, {"id": rid, "object": "chat.completion", "created": created, "model": svc.model,
+                                 "choices": [{"index": 0, "message": msg, "finish_reason": finish_of(rep, done)}],
+                                 "usage": usage_of(done),
+                                 "timings": {"prompt_ms": done["prompt_ms"], "predicted_ms": done["gen_ms"],
+                                             "predicted_per_second": 1000 * done["produced"] / max(done["gen_ms"], 1e-3)}})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def chunk(obj):
+                b = ("data: " + (obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)) + "\n\n").encode("utf-8")
+                self.wfile.write(f"{len(b):x}\r\n".encode() + b + b"\r\n")
+                self.wfile.flush()
+
+            def piece(delta, fin=None, extra=None):
+                o = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
+                if extra:
+                    o.update(extra)
+                chunk(o)
+
+            try:
+                piece({"role": "assistant", "content": ""})
+                rep, done = svc.run(req, lambda k, d: piece({"reasoning_content": d} if k == "reasoning" else {"content": d}))
+                calls = rep.tool_calls()
+                if calls:
+                    piece({"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]})
+                piece({}, finish_of(rep, done), {"usage": usage_of(done)})
+                chunk("[DONE]")
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as e:
+                try:
+                    chunk({"error": {"message": str(e)}})
+                except Exception:
+                    return
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+
+    return H
+
+
+def main():
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--host", default=None)
+    a = ap.parse_args()
+    cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    svc = Service(cfg)
+    host, port = a.host or cfg.get("host", "127.0.0.1"), a.port or int(cfg.get("port", 8080))
+    srv = ThreadingHTTPServer((host, port), make_handler(svc))
+    log(f"listening on http://{host}:{port}  (model {svc.model})")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        svc.engine.close()
+
+
+if __name__ == "__main__":
+    main()
