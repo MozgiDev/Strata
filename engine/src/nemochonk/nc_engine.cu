@@ -726,7 +726,7 @@ struct Engine {
             const auto f0 = Clock::now();
             static const int early = env_int("NC_UP_EARLY", 0);
             // a long window: NC_UP_LONG copies per 16 rows (the cache follows a long prompt's topic as often as before)
-            static const int up_long = env_int("NC_UP_LONG", 12);
+            static const int up_long = env_int("NC_UP_LONG", 24);
             const int budget = T > kHeadRows ? up_long * ((T + 15) / 16) : dyn_up;
             flush(early > 0 ? std::max(0, budget - (int) (n_up - up_at_step)) : budget);
             std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);

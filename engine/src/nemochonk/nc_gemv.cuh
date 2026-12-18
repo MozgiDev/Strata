@@ -193,6 +193,109 @@ inline void gemv3_launch(const uint32_t* W, const float* x, int ldx, float* y, i
         default: k_gemv3<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
     }
 }
+/// Long windows (T > 16, prompts): a tiled GEMM.  A block owns 64 rows (two groups of 32) and up to 128 rows of x; per
+/// half superblock (32 columns) it decodes the 64 x 32 weights once into shared memory, stages x transposed, and each
+/// thread accumulates 4 rows x 8 tokens.  The weights are read and decoded once for the whole window.
+template <int B, int ACT, int RB>
+__global__ void __launch_bounds__(256) k_gemm(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y,
+                                               int ldy, int rows, int nsb, int T) {
+    // split K: blockIdx.y takes a share of the superblocks and adds its sums to y (zeroed first; no activation then)
+    const int sbA = nsb * blockIdx.y / gridDim.y, sbB = nsb * (blockIdx.y + 1) / gridDim.y;
+    constexpr int BR = RB * 32, RT = BR / 16;   // rows per block, rows per thread
+    __shared__ float4 ws4[32 * (BR / 4 + 1)];   // [k][BR rows + 4 pad] as float4
+    __shared__ float4 xs4[32 * 33];     // [k][128 tokens + 4 pad]
+    float* ws = (float*) ws4;
+    float* xs = (float*) xs4;
+    constexpr int WL = BR + 4, XL = 132;
+    const int tid = threadIdx.x, tr = tid & 15, tt = tid >> 4;
+    const int groups = (rows + 31) / 32, g0 = blockIdx.x * RB;
+    float acc[RT][8];
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    // decode role: row dr of the block, columns dp*NV .. dp*NV+NV-1 of the half
+    constexpr int NV = BR / 8;   // values per thread: 8 (64 rows) or 16 (128 rows)
+    const int dr = tid % BR, dp = tid / BR, dg = g0 + (dr >> 5), dl = dr & 31;
+    const bool dok = dg < groups;
+    const uint32_t* wg = W + (size_t) (dok ? dg : 0) * nsb * sb_words(B) * 32 + dl;
+    for (int sb = sbA; sb < sbB; ++sb) {
+        for (int h = 0; h < 2; ++h) {
+            __syncthreads();
+            // x: 128 tokens x 32 columns, transposed into xs[k][t]
+            for (int i = tid; i < 128 * 8; i += 256) {
+                const int t = i >> 3, c4 = i & 7;
+                const float4 v = t < T ? *(const float4*) (x + (size_t) t * ldx + sb * 64 + h * 32 + c4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                xs[(c4 * 4 + 0) * XL + t] = v.x; xs[(c4 * 4 + 1) * XL + t] = v.y;
+                xs[(c4 * 4 + 2) * XL + t] = v.z; xs[(c4 * 4 + 3) * XL + t] = v.w;
+            }
+            // w: 8 values of row dr
+            float v[NV];
+            if (!dok) {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) v[j] = 0.f;
+            } else if (B == 16) {
+                const uint32_t* w = wg + (size_t) sb * 32 * 32;
+#pragma unroll
+                for (int j = 0; j < NV; j += 2) {
+                    const uint32_t u = w[32 * ((h * 32 + dp * NV + j) >> 1)];
+                    v[j] = __uint_as_float(u << 16); v[j + 1] = __uint_as_float(u & 0xffff0000u);
+                }
+            } else {
+                const uint32_t* w = wg + (size_t) sb * sb_words(B) * 32;
+                const uint32_t s2 = w[0];
+                const float sc = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff))) * (1.f / kScaleMul);
+                uint32_t q[B + 1];
+#pragma unroll
+                for (int i = 0; i < B; ++i) q[i] = w[32 * (1 + h * B + i)];
+                q[B] = 0;
+#pragma unroll
+                for (int j = 0; j < NV; ++j) v[j] = nc_val<B>(q, dp * NV + j) * sc;
+            }
+#pragma unroll
+            for (int j = 0; j < NV; ++j) ws[(dp * NV + j) * WL + dr] = v[j];
+            __syncthreads();
+#pragma unroll 8
+            for (int k = 0; k < 32; ++k) {
+                float av[RT];
+#pragma unroll
+                for (int i = 0; i < RT; i += 4) {
+                    const float4 a = *(const float4*) (ws + k * WL + i * 16 + tr * 4);   // rows i*16 + tr*4 .. + 3
+                    av[i] = a.x; av[i + 1] = a.y; av[i + 2] = a.z; av[i + 3] = a.w;
+                }
+                const float4 b0 = *(const float4*) (xs + k * XL + tt * 8), b1 = *(const float4*) (xs + k * XL + tt * 8 + 4);
+                const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+                for (int i = 0; i < RT; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RT; ++i) {
+        const int row = g0 * 32 + (i & ~3) * 16 + tr * 4 + (i & 3);
+        if (row >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int t = tt * 8 + j;
+            if (t < T) {
+                if (gridDim.y > 1) atomicAdd(y + (size_t) t * ldy + row, acc[i][j]);
+                else y[(size_t) t * ldy + row] = ACT == kActReluSq ? crelu2(acc[i][j]) : acc[i][j];
+            }
+        }
+    }
+}
+template <int B, int ACT>
+inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
+    const int groups = (rows + 31) / 32;
+    // 128 rows per block when that still gives two blocks per SM (28 SMs), else 64.  (Splitting the columns of the
+    // small matrices over more blocks, with atomic adds, was slower.)
+    const int rb = groups >= 4 * 56 ? 4 : 2, blocks = (groups + rb - 1) / rb, nsb = cols / 64;
+    const dim3 grid(blocks, 1);
+    if (rb == 2) k_gemm<B, ACT, 2><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+    else k_gemm<B, ACT, 4><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+}
 template <int B, int T, int ACT, bool SH>
 inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
@@ -236,6 +339,13 @@ inline void gemv_t(const uint32_t* W, const float* x, int ldx, float* y, int ldy
 inline void gemv(int B, int act, const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
     // windows past 16 rows (long prompts): one launch, chunks of 16 rows on the grid's y (the weights read once per chunk;
     // the last chunk's extra rows use the buffers' spare rows)
+    static const bool gemm = !getenv("NC_GEMM_OFF");
+    if (T > 16 && T <= 128 && gemm) {   // long windows: the tiled GEMM
+#define NC_GCASE(b) case b: act ? gemm_launch<b, 1>(W, x, ldx, y, ldy, rows, cols, T, st) : gemm_launch<b, 0>(W, x, ldx, y, ldy, rows, cols, T, st); break;
+        switch (B) { NC_GCASE(4) NC_GCASE(5) NC_GCASE(6) NC_GCASE(8) default: NC_GCASE(16) }
+#undef NC_GCASE
+        return;
+    }
     int nc = 1;   // (chunks of 32 rows spill registers: 2x slower)
     if (T > 16) { nc = (T + 15) / 16; T = 16; }
 #define NC_CASE(b) case b: act ? gemv_t<b, 1>(W, x, ldx, y, ldy, rows, cols, T, nc, st) : gemv_t<b, 0>(W, x, ldx, y, ldy, rows, cols, T, nc, st); break;

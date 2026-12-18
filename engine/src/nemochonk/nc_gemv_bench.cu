@@ -9,8 +9,8 @@ using namespace nemochonk;
 int main() {
     struct Sh { const char* n; int r, c; } sh[] = {{"gdp in", 18528, 3072}, {"gdp out", 3072, 1536}, {"shared w1", 4096, 3072}, {"shared w2", 3072, 4096}, {"head/4", 65536, 3072}, {"ffn w1", 12288, 3072}, {"ffn w2", 3072, 12288}};
     std::mt19937 g(1); std::normal_distribution<float> nd(0, 1);
-    float *x, *y; cudaMalloc(&x, 4 * 12288 * 4); cudaMalloc(&y, 4 * 65536 * 4);
-    std::vector<float> hx(4 * 12288); for (auto& v : hx) v = nd(g);
+    float *x, *y; cudaMalloc(&x, 128 * 12288 * 4); cudaMalloc(&y, (size_t) 128 * 65536 * 4);
+    std::vector<float> hx(128 * 12288); for (auto& v : hx) v = nd(g);
     cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
     for (auto& s : sh) {
         std::vector<uint16_t> src((size_t) s.r * s.c);
@@ -21,7 +21,7 @@ int main() {
             uint32_t* W; if (cudaMalloc(&W, nb)) { printf("no VRAM\n"); return 1; }
             cudaMemcpy(W, q.data(), nb, cudaMemcpyHostToDevice);
             printf("%-10s B=%-2d %6.1f MB ", s.n, B, nb / 1e6);
-            for (int T = 1; T <= 4; ++T) {
+            for (int T : {1, 2, 4, 128}) {
                 gemv(B, 0, W, x, 12288, y, 65536, s.r, s.c, T, 0); cudaDeviceSynchronize();
                 const int it = 60;
                 cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
