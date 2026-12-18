@@ -224,7 +224,10 @@ inline void gemv_t(const uint32_t* W, const float* x, int ldx, float* y, int ldy
         case 1: gemv_launch<B, 1, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
         case 2: gemv_launch<B, 2, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
         case 3: gemv_launch<B, 3, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
-        default: gemv_launch<B, 4, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
+        case 4: gemv_launch<B, 4, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
+        // larger windows (prompts): rounded up; the extra rows read and write the buffers' spare rows (kMaxT rows each)
+        case 5: case 6: case 7: case 8: gemv_launch<B, 8, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
+        default: gemv_launch<B, 16, ACT>(W, x, ldx, y, ldy, rows, cols, st); break;
     }
 }
 inline void gemv(int B, int act, const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {

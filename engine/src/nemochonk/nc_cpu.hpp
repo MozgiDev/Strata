@@ -9,7 +9,7 @@
 
 namespace nemochonk {
 
-constexpr int kLat = 768, kHid = 4096, kExperts = 512, kTopK = 10, kMaxT = 4;
+constexpr int kLat = 768, kHid = 4096, kExperts = 512, kTopK = 10, kMaxT = 16;
 constexpr int kJobT = 4;   // tokens per host job: an expert that more tokens of the window use gets several jobs
 constexpr size_t kW1Codes = (size_t) kHid * kLat / 2, kW1Scales = (size_t) kHid * kLat / 32;
 constexpr size_t kRec = 2 * (kW1Codes + kW1Scales);   // 3 342 336

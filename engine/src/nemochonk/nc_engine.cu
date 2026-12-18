@@ -691,7 +691,7 @@ struct Engine {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = 4; bool srv = false;
+    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 16); bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
@@ -759,7 +759,9 @@ int main(int argc, char** argv) {
         fwrite(ik.data(), 2, ik.size(), f); fwrite(sc.data(), 4, sc.size(), f); fwrite(sl.data(), 4, sl.size(), f); fclose(f);
         fprintf(stderr, "indexer dump: layer %d, %d keys\n", lm, nk);
     }
-    fprintf(stderr, "prompt %zu tokens, %.1f tok/s\n", tok.size(), tok.size() / ms_since(t0) * 1e3);
+    fprintf(stderr, "prompt %zu tokens, %.1f tok/s (per window: host experts %.2f ms, waits for the card %.2f ms, %.1f jobs, %.1f host experts of %.1f)\n",
+            tok.size(), tok.size() / ms_since(t0) * 1e3, E.t_cpu / std::max<int64_t>(1, E.n_steps), E.t_wait / std::max<int64_t>(1, E.n_steps),
+            (double) E.n_jobs / std::max<int64_t>(1, E.n_steps), (double) E.n_miss / std::max<int64_t>(1, E.n_steps), (double) E.n_used / std::max<int64_t>(1, E.n_steps));
     if (E.prof_on && getenv("NC_PROF_PROMPT")) {
         double tot = 0; for (int i = 0; i < 22; ++i) tot += E.cat_ms[i];
         for (int i = 0; i < 22; ++i) if (E.cat_ms[i] > 0) fprintf(stderr, "  prompt group %2d %9.1f ms %5.1f %%\n", i, E.cat_ms[i], 100 * E.cat_ms[i] / tot);
