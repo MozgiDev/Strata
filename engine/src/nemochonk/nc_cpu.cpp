@@ -116,6 +116,7 @@ struct alignas(64) Slot {                         // one job's intermediate stat
 
 struct alignas(64) Worker {
     alignas(64) float out[kMaxT][kLat];
+    int sink;
 };
 
 std::vector<int> physical_cores() {
@@ -150,6 +151,12 @@ struct CpuPool::Impl {
     static constexpr int kMaxJobs = kTopK * kMaxT;
     const CpuJob* jobs = nullptr;
     int n = 0, T = 0, total = 0;
+    static constexpr int kPfBytes = 65536, kPfChunks = (int) (kRec / kPfBytes);
+    static_assert(kRec % kPfBytes == 0);
+    bool pf_mode = false;
+    const uint8_t* const* pf = nullptr;
+    const volatile uint32_t* pf_stop = nullptr;
+    uint32_t pf_val = 0;
     alignas(64) std::atomic<uint64_t> head{0};    // epoch << 32 | next task
     alignas(64) std::atomic<int> done{0};
     alignas(64) std::atomic<bool> quit{false}, hot{false};
@@ -185,6 +192,16 @@ struct CpuPool::Impl {
         });
     }
     void task(int i, Worker& W) {
+        if (pf_mode) {
+            if (*pf_stop == pf_val) return;
+            const uint8_t* p = pf[i / kPfChunks] + (size_t) (i % kPfChunks) * kPfBytes;
+            __m512i acc = _mm512_setzero_si512();
+            for (int k = 0; k < kPfBytes; k += 256)
+                acc = _mm512_or_si512(_mm512_or_si512(acc, _mm512_load_si512(p + k)),
+                                      _mm512_or_si512(_mm512_or_si512(_mm512_load_si512(p + k + 64), _mm512_load_si512(p + k + 128)), _mm512_load_si512(p + k + 192)));
+            W.sink = _mm512_reduce_or_epi32(acc);
+            return;
+        }
         if (i < n * kT1) {
             const int j = i / kT1, c = i % kT1;
             switch (jobs[j].nt) { case 1: up<1>(j, c); break; case 2: up<2>(j, c); break;
@@ -243,6 +260,20 @@ int CpuPool::threads() const { return (int) p_->w.size(); }
 void CpuPool::awake(bool on) {
     { std::lock_guard<std::mutex> lk(p_->mu); p_->hot = on; }
     if (on) p_->cv.notify_all();
+}
+
+void CpuPool::prefetch(const uint8_t* const* recs, int n, const volatile uint32_t* stop, uint32_t stop_val) {
+    Impl& P = *p_;
+    if (n <= 0) return;
+    P.pf_mode = true; P.pf = recs; P.pf_stop = stop; P.pf_val = stop_val;
+    P.total = n * Impl::kPfChunks;
+    P.done.store(0, std::memory_order_relaxed);
+    ++P.epoch;
+    P.head.store((uint64_t) P.epoch << 32, std::memory_order_release);
+    if (!P.hot.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> lk(P.mu); P.cv.notify_all(); }
+    P.drain(P.epoch, P.w[0]);
+    while (P.done.load(std::memory_order_acquire) != P.total) _mm_pause();
+    P.pf_mode = false;
 }
 
 void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) {

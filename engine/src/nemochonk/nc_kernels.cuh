@@ -27,6 +27,13 @@ struct HostOut {
     volatile uint32_t seq[kMaxT];
     uint32_t pad[12];
 };
+/// The card's guess at the next MoE layer's experts (its router applied to this layer's routing stream), ranked.
+constexpr int kPred = 16;
+struct HostPred {
+    int32_t id[kMaxT][kPred];
+    volatile uint32_t seq;
+    uint32_t pad[15];
+};
 struct HostIn {
     float y[kMaxT][kLat];
     volatile uint32_t seq;
@@ -502,7 +509,7 @@ __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __r
 /// Top 10 of sigmoid(logit) + bias, the weights, the split between VRAM and the host, and the message to the host.
 /// rt: [T][1280], 512 logits then the latent.  ent_slot / ent_w: [T][10]; acc is cleared.
 __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ bias, const int16_t* __restrict__ slot, HostOut* H,
-                        const Ctl* C, int* __restrict__ ent_slot, float* __restrict__ ent_w, float* __restrict__ acc) {
+                        const Ctl* C, int* __restrict__ ent_slot, float* __restrict__ ent_w, float* __restrict__ acc, int* __restrict__ ent_exp = nullptr, bool sig = true) {
     __shared__ float sk[4], sv[kTopK];
     __shared__ int si[4], top[kTopK];
     const int t = blockIdx.x, id = threadIdx.x;   // 128 threads
@@ -542,6 +549,7 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
         const float w = sv[id] / s * 3.16f;
         const int e = top[id], sl = slot[e];
         ent_slot[t * kTopK + id] = sl;
+        if (ent_exp) ent_exp[t * kTopK + id] = e;
         ent_w[t * kTopK + id] = w;
         H->w[t][id] = w;
         H->id[t][id] = sl >= 0 ? -1 - e : e;
@@ -553,7 +561,72 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
     }
     __threadfence_system();
     __syncthreads();
-    if (id == 0) H->seq[t] = C->seq;
+    if (id == 0 && sig) H->seq[t] = C->seq;
+}
+/// Top kPred experts by routing key (sigmoid + bias) for each token, then the signal.  128 threads per token.
+__global__ void k_pred(const float* __restrict__ rt, const float* __restrict__ bias, HostPred* P, const Ctl* C, int T) {
+    __shared__ float sk[4];
+    __shared__ int si[4];
+    const int id = threadIdx.x;
+    for (int t = 0; t < T; ++t) {
+        const float* r = rt + (size_t) t * 1280;
+        float key[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) key[j] = 1.f / (1.f + expf(-r[j * 128 + id])) + bias[j * 128 + id];
+        for (int n = 0; n < kPred; ++n) {
+            int b = 0;
+#pragma unroll
+            for (int j = 1; j < 4; ++j) if (key[j] > key[b]) b = j;
+            float k = key[b];
+            int e = b * 128 + id;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) {
+                const float k2 = __shfl_xor_sync(0xffffffffu, k, d);
+                const int e2 = __shfl_xor_sync(0xffffffffu, e, d);
+                if (k2 > k || (k2 == k && e2 < e)) k = k2, e = e2;
+            }
+            if ((id & 31) == 0) sk[id >> 5] = k, si[id >> 5] = e;
+            __syncthreads();
+            k = sk[0]; e = si[0];
+#pragma unroll
+            for (int g = 1; g < 4; ++g) if (sk[g] > k || (sk[g] == k && si[g] < e)) k = sk[g], e = si[g];
+            if ((e & 127) == id) key[e >> 7] = -INFINITY;
+            if (id == 0) P->id[t][n] = e;
+            __syncthreads();
+        }
+    }
+    __threadfence_system();
+    if (id == 0) P->seq = C->seq;
+}
+/// The card's PCIe lane: up to Z experts the host would compute (the first misses, by order) are read by the card from
+/// page-locked host memory instead, while the host computes the rest.  Their entries get kZcBase + expert; then the
+/// message to the host goes out.  One thread.
+constexpr int kZcBase = 100000;
+__global__ void k_zc(int* __restrict__ ent_slot, const int* __restrict__ ent_exp, HostOut* H, const Ctl* C, int T, int Z, int lim) {
+    if (threadIdx.x != 0) return;
+    int ch[8], n = 0;
+    for (int e = 0; e < T * kTopK && n < Z; ++e) {
+        const int x = ent_exp[e];
+        if (ent_slot[e] >= 0 || x >= lim) continue;
+        bool dup = false;
+        for (int j = 0; j < n; ++j) dup |= ch[j] == x;
+        if (!dup) ch[n++] = x;
+    }
+    for (int e = 0; e < T * kTopK; ++e) {
+        if (ent_slot[e] >= 0) continue;
+        const int x = ent_exp[e];
+        for (int j = 0; j < n; ++j)
+            if (ch[j] == x) { ent_slot[e] = kZcBase + x; H->id[e / kTopK][e % kTopK] = -1 - x; }
+    }
+    __threadfence_system();
+    for (int t = 0; t < T; ++t) H->seq[t] = C->seq;
+}
+/// The host records are registered in pieces of kZcPiece experts, each with its own card address (zt).
+constexpr int kZcPiece = 320;
+__device__ __forceinline__ const uint8_t* rec_of(const uint8_t* pool, const uint8_t* const* zt, int lb, int sl) {
+    if (sl < kZcBase) return pool + (size_t) sl * kRec;
+    const int i = lb + sl - kZcBase;
+    return zt[i / kZcPiece] + (size_t) (i % kZcPiece) * kRec;
 }
 /// The MXFP4 code in the low nibble `s` bits up as value * 2^-126 (exact: the small codes are subnormal floats)
 __device__ __forceinline__ float fp4(uint32_t w, int s) {
@@ -655,7 +728,8 @@ __device__ __forceinline__ int exp_group(const int* __restrict__ ent_slot, int e
     for (int i = e; i < ne && n < 4; ++i) if (ent_slot[i] == sl) ents[n++] = i;
     return n;
 }
-__global__ void k_exp1m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h) {
+__global__ void k_exp1m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h,
+                        const uint8_t* const* zt = nullptr, int lb = 0) {
     const int e = blockIdx.x / 16, ne = gridDim.x / 16;
     int ents[4];
     const int n = exp_group(ent_slot, e, ne, ents);
@@ -668,13 +742,13 @@ __global__ void k_exp1m(const uint8_t* __restrict__ pool, const int* __restrict_
     }
     __syncthreads();
     const int row = (blockIdx.x % 16) * 256 + threadIdx.x;
-    const uint8_t* p = pool + (size_t) ent_slot[e] * kRec;
+    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]);
     float y[4];
     exp_rows(p, p + kW1Codes, 24, row, 0, 24, x, kLat, n, y);
     for (int j = 0; j < n; ++j) h[(size_t) ents[j] * kHid + row] = crelu2(y[j] * kDown);
 }
 __global__ void k_exp2m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
-                        const float* __restrict__ h, float* __restrict__ acc) {
+                        const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0) {
     const int per = 3 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
     int ents[4];
     const int n = exp_group(ent_slot, e, ne, ents);
@@ -688,7 +762,7 @@ __global__ void k_exp2m(const uint8_t* __restrict__ pool, const int* __restrict_
         for (int i = threadIdx.x; i < m; i += 256) x[j * m + i] = hh[i] * kUp;
     }
     __syncthreads();
-    const uint8_t* p = pool + (size_t) ent_slot[e] * kRec + kRec / 2;
+    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]) + kRec / 2;
     float y[4];
     exp_rows(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, x - part * nb * 32, m, n, y);
     for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * kDown * ent_w[ents[j]]);

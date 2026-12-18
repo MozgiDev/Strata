@@ -29,6 +29,9 @@ public:
     ~CpuPool();
     /// out[t][768] = sum over the jobs of w * expert(x[t]).  x: [T][768].
     void run(const float* x, int T, const CpuJob* jobs, int n, float* out);
+    /// Reads n expert records so that they sit in the caches, all workers sharing the work; it stops early once
+    /// *stop == stop_val.  For the experts of the next layer while the card is still busy.
+    void prefetch(const uint8_t* const* recs, int n, const volatile uint32_t* stop, uint32_t stop_val);
     /// keeps the workers spinning (decode) or lets them sleep (idle)
     void awake(bool on);
     int threads() const;
