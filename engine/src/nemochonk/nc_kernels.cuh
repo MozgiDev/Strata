@@ -686,6 +686,16 @@ __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __r
 }
 
 // ---- the latent MoE ----------------------------------------------------------------------------------------------
+/// NC_TL timing test: (kind, %globaltimer) pairs, kind 0 = a router signalled, 1 = k_moe_fin starts, 2 = it saw the host.
+__device__ unsigned long long g_tl[4096][2];
+__device__ int g_tl_n;
+__device__ int g_tl_on;
+__device__ __forceinline__ void tl_mark(int kind) {
+    if (!g_tl_on) return;
+    unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    const int i = atomicAdd(&g_tl_n, 1);
+    if (i < 4096) { g_tl[i][0] = (unsigned long long) kind; g_tl[i][1] = t; }
+}
 /// Top 10 of sigmoid(logit) + bias, the weights, the split between VRAM and the host, and the message to the host.
 /// rt: [T][1280], 512 logits then the latent.  ent_slot / ent_w: [T][10]; acc is cleared.
 __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ bias, const int16_t* __restrict__ slot, HostOut* H,
@@ -760,6 +770,7 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
     __threadfence_system();
     __syncthreads();
     if (id == 0 && sig) H->seq[t] = C->seq;
+    if (id == 0 && t == 0) tl_mark(0);
 }
 /// Top kPred experts by routing key (sigmoid + bias) for each token, then the signal.  128 threads per token.
 __global__ void k_pred(const float* __restrict__ rt, const float* __restrict__ bias, HostPred* P, const Ctl* C, int T) {
@@ -1182,7 +1193,7 @@ __global__ void __launch_bounds__(256) k_exp2v(const uint8_t* __restrict__ pool,
 __global__ void k_moe_fin(const float* __restrict__ acc, const HostIn* I, const Ctl* C, const float* __restrict__ n, float* __restrict__ z) {
     __shared__ float s[8];
     const int t = blockIdx.x, id = threadIdx.x;
-    if (id == 0) { const uint32_t seq = C->seq; while (*(volatile const uint32_t*) &I->seq != seq) {} }
+    if (id == 0) { if (t == 0) tl_mark(1); const uint32_t seq = C->seq; while (*(volatile const uint32_t*) &I->seq != seq) {} if (t == 0) tl_mark(2); }
     __syncthreads();
     float v[3], a = 0.f;
 #pragma unroll

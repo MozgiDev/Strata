@@ -144,6 +144,8 @@ struct Engine {
     int64_t pr_miss = 0, pr_hit10 = 0, pr_hit16 = 0, pr_out = 0, pr_n = 0;
     float *hemb, *hlogits; unsigned long long* hbest;
     uint8_t* experts = nullptr; bool pinned = false; size_t reg_end = 0;   // experts below reg_end are page-locked
+    uint8_t* stage = nullptr; int n_stage = 0;
+    float lay_ema[32] = {};                 // host time per MoE layer and step (us), averaged: NC_XL takes slots from the layers with time to spare
     // the adaptive cache (NC_UP > 0): after each layer, up to NC_UP experts the host just computed are copied into the
     // slots of that layer's least used resident experts; the copies run on the copy engine while the card works
     int dyn_up = 0; float dyn_decay = 0.97f; std::vector<float> score; cudaEvent_t ev_up = nullptr; int64_t n_up = 0, up_at_step = 0;
@@ -359,6 +361,9 @@ struct Engine {
         std::vector<std::thread> t;
         for (int i = 0; i < 4; ++i) t.emplace_back(rdr);
         for (auto& i : t) i.join();
+        // a few page-locked slots first: copies of experts that stay pageable go through them (flush)
+        n_stage = env_int("NC_STAGE", 4);
+        if (n_stage > 0 && cudaHostAlloc((void**) &stage, (size_t) n_stage * kRec, cudaHostAllocDefault) != cudaSuccess) { stage = nullptr; n_stage = 0; cudaGetLastError(); }
         // registered in pieces of whole experts (a copy may not span two registrations); what Windows refuses stays pageable
         pinned = env_int("NC_PIN", 1) != 0;
         const size_t piece = (size_t) kZcPiece * kRec;
@@ -387,6 +392,35 @@ struct Engine {
         // without a profile: the same number of experts per layer
         for (int i = 0; i < n_moe * kExperts; ++i) o.push_back({prof[(size_t) i] - 1e-6f * (float) (i % kExperts), i});
         std::sort(o.begin(), o.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        if (env_int("NC_XL_PLACE", env_int("NC_XL", 1))) {
+            // the order of the experts: each next slot to the layer whose host time (estimated from the profile) passes
+            // NC_XL_W us the most, its most used expert; once no layer passes it, by use alone.  A step of R rows uses
+            // expert e with probability 1 - exp(-u_e), u_e = 10 R x its share of its layer's uses; each costs kXlUs on the host.
+            const float R = 1.7f, us = (float) env_int("NC_XL_US", 55), W = (float) env_int("NC_XL_W", 300);
+            std::vector<std::vector<std::pair<float, int>>> per((size_t) n_moe);
+            std::vector<float> h((size_t) n_moe, 0.f);
+            for (int L = 0; L < n_moe; ++L) {
+                double tot = 0; for (int e = 0; e < kExperts; ++e) tot += prof[(size_t) L * kExperts + e];
+                for (int e = 0; e < kExperts; ++e) {
+                    const float u = tot > 0 ? (float) (10.0 * R * prof[(size_t) L * kExperts + e] / tot) : 10.f * R / kExperts;
+                    const float pu = us * (1.f - std::exp(-u));
+                    per[(size_t) L].push_back({pu, L * kExperts + e}); h[(size_t) L] += pu;
+                }
+                std::sort(per[(size_t) L].begin(), per[(size_t) L].end(), [](auto& a, auto& b) { return a.first > b.first; });
+            }
+            std::vector<size_t> nx((size_t) n_moe, 0);
+            o.clear();
+            for (int k = 0; k < n_moe * kExperts; ++k) {
+                int best = -1; float bv = -1.f;
+                for (int L = 0; L < n_moe; ++L) {
+                    if (nx[(size_t) L] >= per[(size_t) L].size()) continue;
+                    const float g = per[(size_t) L][nx[(size_t) L]].first * (h[(size_t) L] > W ? 1.f : 0.05f);
+                    if (g > bv) { bv = g; best = L; }
+                }
+                auto& c = per[(size_t) best][nx[(size_t) best]++];
+                o.push_back({c.first, c.second}); h[(size_t) best] -= c.first;
+            }
+        }
         owner.assign((size_t) slots, -1);
         for (int s = 0; s < slots; ++s) {
             // the most used experts at the bottom (o is sorted by use): the keys take the top slots first
@@ -646,7 +680,8 @@ struct Engine {
                 if ((++n & 0xfffff) == 0 && cudaStreamQuery(st) != cudaErrorNotReady && H.seq[t] != seq)
                     die("the card stopped before MoE layer " + std::to_string(mi) + ": " + cudaGetErrorString(cudaGetLastError()));
             }
-        t_wait += ms_since(a); a = Clock::now();
+        t_wait_last = ms_since(a); t_wait += t_wait_last; a = Clock::now();
+        if (tl_on) tl_host.push_back({0, a});
         static std::vector<CpuJob> jv((size_t) kMaxJobs);
         CpuJob* j = jv.data(); int n = 0; int16_t at[kExperts]; memset(at, -1, sizeof at);
         for (int t = 0; t < T; ++t)
@@ -682,6 +717,8 @@ struct Engine {
             fprintf(stderr, "layer %d: %d jobs, |lat| %.3f |y| %.3f ids %d %d %d w %.3f\n", mi, n, sl, sy, H.id[0][0], H.id[0][1], H.id[0][2], H.w[0][0]);
         }
         _mm_sfence(); HI[mi].seq = seq; _mm_sfence();
+        if (tl_on) tl_host.push_back({1, Clock::now()});
+        { const double cur = ms_since(a); lay_ms[mi] += cur; lay_jobs[mi] += n; lay_wait[mi] += t_wait_last; lay_ema[mi] = 0.95f * lay_ema[mi] + 0.05f * (float) (1000 * cur); }
         t_cpu += ms_since(a);
         if (pf_n > 0 && mi + 1 < 28) {
             // the guessed experts of the next layer that are not in VRAM, best first, into the caches while the card works
@@ -732,11 +769,26 @@ struct Engine {
         for (auto& c : pend) c.first = score[(size_t) c.second];
         std::sort(pend.begin(), pend.end(), [](auto& a, auto& b) { return a.first > b.first; });
         static const bool nocopy = env_int("NC_NOCOPY", 0) != 0;   // timing test only: wrong results
-        int n = 0;
+        // NC_XL: a layer whose host time passes NC_XL_W us may take the slot of a less used expert of a layer whose host
+        // time stays under NC_XL_W - NC_XL_MARGIN (the card would not wait there); otherwise slots stay in their layer
+        static const int xl = env_int("NC_XL", 1);
+        static const float xw = (float) env_int("NC_XL_W", 300), xm = (float) env_int("NC_XL_MARGIN", 80);
+        static const int xmin = env_int("NC_XL_MIN", 16);
+        int dmin[32], dres[32];
+        auto donor_scan = [&](int L) {
+            const float* sc = score.data() + (size_t) L * kExperts; const int16_t* hs = hslot + (size_t) L * kExperts;
+            const uint8_t* u = used_now.data() + (size_t) L * kExperts;
+            int v = -1, r = 0;
+            for (int i = 0; i < kExperts; ++i) if (hs[i] >= 0) { ++r; if (!u[i] && (v < 0 || sc[i] < sc[v])) v = i; }
+            dmin[L] = v; dres[L] = r;
+        };
+        bool scanned = false;
+        int n = 0, staged = 0;
         for (auto& c : pend) {
             if (n >= budget) break;
             const int mi = c.second / kExperts, e = c.second % kExperts;
-            if (((size_t) c.second + 1) * kRec > reg_end) continue;     // only page-locked memory copies in the background
+            const bool paged = ((size_t) c.second + 1) * kRec > reg_end;   // pageable: through a staging slot
+            if (paged && staged >= n_stage) continue;
             const float* sc = score.data() + (size_t) mi * kExperts; int16_t* hs = hslot + (size_t) mi * kExperts;
             const uint8_t* u = used_now.data() + (size_t) mi * kExperts;
             int sl;
@@ -744,13 +796,36 @@ struct Engine {
             else {
                 int v = -1;
                 for (int i = 0; i < kExperts; ++i) if (hs[i] >= 0 && !u[i] && (v < 0 || sc[i] < sc[v])) v = i;
-                if (v < 0 || sc[v] >= sc[e]) continue;
-                sl = hs[v]; hs[v] = -1;
-                set_tab(mi * kExperts + v, -1);
+                int dl = -1;
+                if (xl && lay_ema[mi] > xw) {
+                    if (!scanned) { for (int L = 0; L < n_moe; ++L) donor_scan(L); scanned = true; }
+                    for (int L = 0; L < n_moe; ++L) {
+                        if (L == mi || dmin[L] < 0 || dres[L] <= xmin || lay_ema[L] >= xw - xm) continue;
+                        const float s = score[(size_t) L * kExperts + dmin[L]];
+                        if (dl < 0 || s < score[(size_t) dl * kExperts + dmin[dl]]) dl = L;
+                    }
+                    if (dl >= 0 && v >= 0 && score[(size_t) dl * kExperts + dmin[dl]] >= sc[v]) dl = -1;
+                }
+                if (dl >= 0) {
+                    const int dv = dmin[dl];
+                    if (score[(size_t) dl * kExperts + dv] >= sc[e]) continue;
+                    int16_t* dh = hslot + (size_t) dl * kExperts;
+                    sl = dh[dv]; dh[dv] = -1;
+                    set_tab(dl * kExperts + dv, -1);
+                    donor_scan(dl);
+                } else {
+                    if (v < 0 || sc[v] >= sc[e]) continue;
+                    sl = hs[v]; hs[v] = -1;
+                    set_tab(mi * kExperts + v, -1);
+                    if (scanned) donor_scan(mi);
+                }
             }
             hs[e] = (int16_t) sl; owner[(size_t) sl] = c.second;
-            if (!nocopy) CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, rec(mi, e), kRec, cudaMemcpyHostToDevice, cp));
+            const uint8_t* src = rec(mi, e);
+            if (paged) { uint8_t* sp = stage + (size_t) staged++ * kRec; memcpy(sp, src, kRec); src = sp; }
+            if (!nocopy) CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec, cudaMemcpyHostToDevice, cp));
             set_tab(mi * kExperts + e, sl);
+            if (scanned) donor_scan(mi);
             ++n; ++n_up;
         }
         pend.clear();
@@ -762,7 +837,12 @@ struct Engine {
         CK(e); t_tail += ms_since(a);
     }
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
+    double lay_ms[32] = {}, lay_wait[32] = {}, t_wait_last = 0; int64_t lay_jobs[32] = {};
+    bool tl_on = false; std::vector<std::pair<int, Clock::time_point>> tl_host;
     void step(const int* tok, int T) {
+        static const int tl_at = env_int("NC_TL", 0);   // timing test: the card's and the host's times in step NC_TL of the decode
+        tl_on = tl_at > 0 && n_steps == tl_at;
+        { const int on = tl_on ? 1 : 0, z = 0; CK(cudaMemcpyToSymbolAsync(g_tl_on, &on, 4, 0, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyToSymbolAsync(g_tl_n, &z, 4, 0, cudaMemcpyHostToDevice, st)); }
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = commit; up_at_step = n_up;
         static const int nocpu2 = env_int("NC_NOCPU", 0);   // 2: timing test, the card never waits for the host
         if (nocpu2 == 2) for (int m = 0; m < n_moe; ++m) HI[m].seq = seq;
@@ -808,6 +888,15 @@ struct Engine {
             t_flush += ms_since(f0);
         }
         finish(); prof_collect();
+        if (tl_on) {
+            unsigned long long g[4096][2]; int gn = 0;
+            CK(cudaMemcpyFromSymbol(&gn, g_tl_n, 4)); CK(cudaMemcpyFromSymbol(g, g_tl, sizeof g));
+            gn = std::min(gn, 4096);
+            FILE* f = fopen("tl.txt", "w");
+            for (int i = 0; i < gn; ++i) fprintf(f, "card %llu %.3f\n", g[i][0], (g[i][1] - g[0][1]) / 1000.0);
+            for (auto& h : tl_host) fprintf(f, "host %d %.3f\n", h.first, std::chrono::duration<double, std::micro>(h.second - tl_host[0].second).count());
+            fclose(f); tl_host.clear(); tl_on = false;
+        }
         spos = commit ? pos + T : pos; ++n_steps;
     }
     /// The MTP block over the T rows of the last trunk step: tok_next[t] is the token after row t.  Same pos as that step.
@@ -910,6 +999,7 @@ int main(int argc, char** argv) {
     }
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
     E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0; E.t_pf = 0; E.n_skip = 0;
+    std::fill(E.lay_ms, E.lay_ms + 32, 0.0); std::fill(E.lay_wait, E.lay_wait + 32, 0.0); std::fill(E.lay_jobs, E.lay_jobs + 32, (int64_t) 0);
     t0 = Clock::now();
     // NC_MTP=1: one draft from the MTP block, checked in a window of two.  The text is the same as without it.
     const bool use_mtp = env_int("NC_MTP", 0) != 0;
@@ -950,6 +1040,13 @@ int main(int argc, char** argv) {
     fprintf(stderr, "decode %d tokens, %.1f tok/s, %.2f ms/token: wait card %.2f, host experts %.2f, tail %.2f; experts in VRAM %.1f %%, %.1f copied in per token\n", n,
             n / ms * 1e3, ms / n, E.t_wait / n, E.t_cpu / n, E.t_tail / n, 100.0 - 100.0 * (double) E.n_miss / (double) std::max<int64_t>(1, E.n_used), (double) E.n_up / n);
     if (E.dyn_up) fprintf(stderr, "copies: planning %.3f ms per token; the next step waited %.2f ms per token for them (NC_UPSYNC=1 to measure)\n", E.t_flush / n, E.t_upwait / n);
+    if (env_int("NC_LSTAT", 0)) {
+        const double st = (double) std::max<int64_t>(1, E.n_steps);
+        for (int m = 0; m < E.n_moe; ++m) {
+            int held = 0; for (int e = 0; e < kExperts; ++e) held += E.hslot[(size_t) m * kExperts + e] >= 0;
+            fprintf(stderr, "layer %2d: %3d slots, %5.2f host experts, host %6.1f us, waited %6.1f us per step\n", m, held, E.lay_jobs[m] / st, 1000 * E.lay_ms[m] / st, 1000 * E.lay_wait[m] / st);
+        }
+    }
     if (use_mtp) fprintf(stderr, "MTP: %lld drafts, %.1f %% accepted, %.2f tokens per step\n", (long long) n_draft, 100.0 * n_acc / std::max<int64_t>(1, n_draft), (double) n / std::max<int64_t>(1, E.n_steps));
     if (E.skip_max) fprintf(stderr, "expert skip: %.1f host experts skipped per token (%.1f %% of routed)\n", (double) E.n_skip / n, 100.0 * E.n_skip / std::max<int64_t>(1, E.n_used));
     if (E.pf_n) fprintf(stderr, "preload: %d guessed experts per layer, %.2f ms per token\n", E.pf_n, E.t_pf / n);

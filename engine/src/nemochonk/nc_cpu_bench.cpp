@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
             double best = 1e9, sum = 0;
             const int it = 400;
             for (int k = 0; k < it; ++k) {
-                for (int i = 0; i < nj; ++i) { j[i] = {m + kRec * (g() % N), nt, {0, 1, 2}, {1.f, 1.f, 1.f}}; }
+                static const bool hot = getenv("HOT") != nullptr; for (int i = 0; i < nj; ++i) { j[i] = {m + kRec * (hot ? (size_t) i : g() % N), nt, {0, 1, 2}, {1.f, 1.f, 1.f}}; }
                 const auto a = std::chrono::steady_clock::now();
                 P.run(x.data(), nt, j, nj, out.data());
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count();
