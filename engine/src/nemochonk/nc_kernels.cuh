@@ -513,6 +513,92 @@ __global__ void k_exp2(const uint8_t* __restrict__ pool, const int* __restrict__
     const float y = exp_row(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, x - part * n);
     atomicAdd(acc + (size_t) (e / kTopK) * kLat + row, y * kDown * ent_w[e]);
 }
+/// Shared experts across the window's tokens: one block group per distinct expert (the first entry that names it), its
+/// weights read and decoded once for the n <= 4 tokens that chose it.  x: [4][ldx], y[j] for token j of the list.
+template <int N>
+__device__ __forceinline__ void exp_rowsN(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const float* x, int ldx,
+                                          float (&y)[4]) {
+    const uint32_t* c = (const uint32_t*) (codes + (size_t) (row >> 4) * CB * 256) + (row & 15) + b0 * 64;
+    const uint8_t* s = sc + (size_t) (row >> 4) * CB * 16 + (row & 15) + b0 * 16;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) y[j] = 0.f;
+    for (int b = b0; b < b1; ++b, c += 64, s += 16) {
+        float a[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) a[j] = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = c[16 * k];
+            const float f0 = fp4(w, 0), f1 = fp4(w, 8), f2 = fp4(w, 16), f3 = fp4(w, 24), f4 = fp4(w, 4), f5 = fp4(w, 12), f6 = fp4(w, 20), f7 = fp4(w, 28);
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                    const float* xj = x + j * ldx + b * 32 + k * 8;
+                    const float4 l = *(const float4*) xj, h = *(const float4*) (xj + 4);
+                    a[j] = fmaf(f0, l.x, fmaf(f1, l.y, fmaf(f2, l.z, fmaf(f3, l.w, a[j]))));
+                    a[j] = fmaf(f4, h.x, fmaf(f5, h.y, fmaf(f6, h.z, fmaf(f7, h.w, a[j]))));
+                }
+        }
+        const float sv = __uint_as_float((uint32_t) *s << 23);
+#pragma unroll
+        for (int j = 0; j < N; ++j) y[j] = fmaf(a[j], sv, y[j]);
+    }
+}
+__device__ __forceinline__ void exp_rows(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const float* x, int ldx, int n,
+                                         float (&y)[4]) {
+    switch (n) {
+        case 1: exp_rowsN<1>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+        case 2: exp_rowsN<2>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+        case 3: exp_rowsN<3>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+        default: exp_rowsN<4>(codes, sc, CB, row, b0, b1, x, ldx, y); break;
+    }
+}
+/// The entries that share entry e's slot, if e is the first to name it; 0 otherwise.  ne = T * kTopK.
+__device__ __forceinline__ int exp_group(const int* __restrict__ ent_slot, int e, int ne, int (&ents)[4]) {
+    const int sl = ent_slot[e];
+    if (sl < 0) return 0;
+    for (int i = 0; i < e; ++i) if (ent_slot[i] == sl) return 0;
+    int n = 0;
+    for (int i = e; i < ne && n < 4; ++i) if (ent_slot[i] == sl) ents[n++] = i;
+    return n;
+}
+__global__ void k_exp1m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h) {
+    const int e = blockIdx.x / 16, ne = gridDim.x / 16;
+    int ents[4];
+    const int n = exp_group(ent_slot, e, ne, ents);
+    if (!n) return;
+    __shared__ float4 x4[4 * kLat / 4];
+    float* x = (float*) x4;
+    for (int j = 0; j < n; ++j) {
+        const float* r = rt + (size_t) (ents[j] / kTopK) * 1280 + 512;
+        for (int i = threadIdx.x; i < kLat; i += 256) x[j * kLat + i] = r[i] * kUp;
+    }
+    __syncthreads();
+    const int row = (blockIdx.x % 16) * 256 + threadIdx.x;
+    const uint8_t* p = pool + (size_t) ent_slot[e] * kRec;
+    float y[4];
+    exp_rows(p, p + kW1Codes, 24, row, 0, 24, x, kLat, n, y);
+    for (int j = 0; j < n; ++j) h[(size_t) ents[j] * kHid + row] = crelu2(y[j] * kDown);
+}
+__global__ void k_exp2m(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
+                        const float* __restrict__ h, float* __restrict__ acc) {
+    const int per = 3 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
+    int ents[4];
+    const int n = exp_group(ent_slot, e, ne, ents);
+    if (!n) return;
+    constexpr int m = kHid / kE2Parts, nb = m / 32;
+    __shared__ float4 x4[4 * m / 4];
+    float* x = (float*) x4;
+    const int part = z / 3, row = (z % 3) * 256 + threadIdx.x;
+    for (int j = 0; j < n; ++j) {
+        const float* hh = h + (size_t) ents[j] * kHid + part * m;
+        for (int i = threadIdx.x; i < m; i += 256) x[j * m + i] = hh[i] * kUp;
+    }
+    __syncthreads();
+    const uint8_t* p = pool + (size_t) ent_slot[e] * kRec + kRec / 2;
+    float y[4];
+    exp_rows(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, x - part * nb * 32, m, n, y);
+    for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * kDown * ent_w[ents[j]]);
+}
 /// Version 2 of the expert kernels: one warp per group of 16 rows, each lane reads 16 bytes of codes per step.
 /// Lane q holds rows r0..r0+3 (r0 = 4 (q & 3)), columns kk*8..kk*8+7 (kk = (q >> 2) & 3) of column block 2 it + (q >> 4).
 template <int CB, int NIT>

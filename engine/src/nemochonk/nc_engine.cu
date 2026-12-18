@@ -96,6 +96,14 @@ __global__ void k_mean3(const float* __restrict__ R, float* __restrict__ o) {
     }
 }
 __global__ void k_set(int16_t* tab, int i, int v) { tab[i] = (int16_t) v; }
+/// The step's control block from page-locked host memory, and the best tokens back: small kernels, not copies, because
+/// the copy engine may be busy with experts for tens of milliseconds and a copy would wait behind them.
+__global__ void k_ctl(const Ctl* h, Ctl* d) { if (threadIdx.x < 4) ((int*) d)[threadIdx.x] = ((const volatile int*) h)[threadIdx.x]; }
+__global__ void k_zero64(unsigned long long* p, int n) { if (threadIdx.x < n) p[threadIdx.x] = 0ull; }
+__global__ void k_put64(const unsigned long long* d, unsigned long long* h, int n) {
+    if (threadIdx.x < n) *(volatile unsigned long long*) (h + threadIdx.x) = d[threadIdx.x];
+    __threadfence_system();
+}
 struct Engine {
     float* dbg = nullptr;
     float* tap = nullptr; int tap_b = -1;   // NC_DBG_BLOCK
@@ -128,7 +136,7 @@ struct Engine {
     std::map<int, cudaGraphExec_t> graphs;
     std::vector<float> prof_out;
     FILE* trace = nullptr;         // NC_TRACE_OUT: per token, 28 layers x 10 experts as int16   // NC_PROFILE_OUT: how often each expert was chosen, [29][512] floats
-    double t_wait = 0, t_cpu = 0, t_tail = 0; int64_t n_miss = 0, n_used = 0, n_steps = 0, n_jobs = 0;
+    double t_wait = 0, t_cpu = 0, t_tail = 0, t_upwait = 0, t_flush = 0; int64_t n_miss = 0, n_used = 0, n_steps = 0, n_jobs = 0;
 
     template <class T> T* dev(size_t n, bool zero = true) {
         T* p; const size_t b = n * sizeof(T);
@@ -361,8 +369,11 @@ struct Engine {
         gv(l.w1, kActReluSq, xf, kDim, h1, 12288, T); gv(l.w2, 0, h1, 12288, sh, kDim, T);
         if (slots) {
             P(14);
-            static const bool v1 = env_int("NC_EXP_V1", 0) != 0;
-            if (v1) {
+            static const int ev = env_int("NC_EXP", 3);
+            if (ev == 3) {
+                k_exp1m<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att);
+                k_exp2m<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
+            } else if (ev == 1) {
                 k_exp1<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att);
                 k_exp2<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
             } else {
@@ -376,7 +387,7 @@ struct Engine {
         gv(l.up, 0, z, kLat, up2, kDim, T);
     }
     void enqueue_trunk(int T) {
-        CK(cudaMemcpyAsync(C, hC, sizeof(Ctl), cudaMemcpyHostToDevice, st));
+        k_ctl<<<1, 32, 0, st>>>(hC, C);   // not a copy: the copy engine may be busy with experts
         k_wrT<768><<<T, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
         for (int b = 0; b < 40; ++b) {
             Layer& l = L[(size_t) b];
@@ -407,15 +418,15 @@ struct Engine {
         const Mat& h = draft ? draft_head : head;
         P(19);
         gv(h, 0, x, kDim, logits, 262144, T);
-        CK(cudaMemsetAsync(best, 0, 8 * kMaxT, st));
+        k_zero64<<<1, 32, 0, st>>>(best, kMaxT);
         P(20);
         k_argmax<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best);
-        CK(cudaMemcpyAsync(hbest, best, 8 * (size_t) T, cudaMemcpyDeviceToHost, st));
+        k_put64<<<1, 32, 0, st>>>(best, hbest, T);
         P(21);
     }
     /// The MTP block: h_t (the trunk's normed output, in hid) with token t+1 (hemb) -> logits for token t+2.
     void enqueue_mtp(int T) {
-        CK(cudaMemcpyAsync(C, hC, sizeof(Ctl), cudaMemcpyHostToDevice, st));
+        k_ctl<<<1, 32, 0, st>>>(hC, C);   // not a copy: the copy engine may be busy with experts
         k_rms<<<T, 256, 0, st>>>(hemb, kDim, mtp_ne, kDim, eh, 2 * kDim);
         k_rms<<<T, 256, 0, st>>>(hid, kDim, mtp_nh, kDim, eh + kDim, 2 * kDim);
         gv(mtp_in, 0, eh, 2 * kDim, mix, kDim, T);
@@ -533,12 +544,18 @@ struct Engine {
         if (dyn_up && slots) {
             // the last step's copies end before this step routes; the scores fade once per step
             static const bool nowait = env_int("NC_NOWAIT", 0) != 0;   // timing test only: unsafe
-            if (!nowait) { CK(cudaEventRecord(ev_up, cp)); CK(cudaStreamWaitEvent(st, ev_up, 0)); }
+            if (!nowait) {
+                CK(cudaEventRecord(ev_up, cp));
+                const auto a0 = Clock::now();
+                if (env_int("NC_UPSYNC", 0)) CK(cudaEventSynchronize(ev_up));   // timing test: the host waits, to measure the stall
+                t_upwait += ms_since(a0);
+                CK(cudaStreamWaitEvent(st, ev_up, 0));
+            }
             for (float& v : score) v *= dyn_decay;
         }
         launch(T, T);
         for (int m = 0; m < n_moe - 1; ++m) serve_moe(m, T);
-        if (dyn_up && slots) flush();
+        if (dyn_up && slots) { const auto f0 = Clock::now(); flush(); t_flush += ms_since(f0); }
         finish(); prof_collect();
         spos = pos; ++n_steps;
     }
@@ -605,7 +622,7 @@ int main(int argc, char** argv) {
     if (mf) fclose(mf);
     fprintf(stderr, "prompt %zu tokens, %.1f tok/s\n", tok.size(), tok.size() / ms_since(t0) * 1e3);
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
-    E.t_wait = E.t_cpu = E.t_tail = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0;
+    E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0;
     t0 = Clock::now();
     // NC_MTP=1: one draft from the MTP block, checked in a window of two.  The text is the same as without it.
     const bool use_mtp = env_int("NC_MTP", 0) != 0;
@@ -637,13 +654,14 @@ int main(int argc, char** argv) {
     const double ms = ms_since(t0);
     fprintf(stderr, "decode %d tokens, %.1f tok/s, %.2f ms/token: wait card %.2f, host experts %.2f, tail %.2f; experts in VRAM %.1f %%, %.1f copied in per token\n", n,
             n / ms * 1e3, ms / n, E.t_wait / n, E.t_cpu / n, E.t_tail / n, 100.0 - 100.0 * (double) E.n_miss / (double) std::max<int64_t>(1, E.n_used), (double) E.n_up / n);
+    if (E.dyn_up) fprintf(stderr, "copies: planning %.3f ms per token; the next step waited %.2f ms per token for them (NC_UPSYNC=1 to measure)\n", E.t_flush / n, E.t_upwait / n);
     if (use_mtp) fprintf(stderr, "MTP: %lld drafts, %.1f %% accepted, %.2f tokens per step\n", (long long) n_draft, 100.0 * n_acc / std::max<int64_t>(1, n_draft), (double) n / std::max<int64_t>(1, E.n_steps));
     if (E.trace) fclose(E.trace);
     if (E.prof_on) {
         static const char* nm[] = {"gdp in", "gdp ring", "gdp conv", "gdp scan", "gdp out", "mqa in", "mqa kvput", "mqa att1", "mqa att2", "mqa out",
-                                   "route gemv", "k_route", "shared w1+w2", "-", "experts", "moe_fin", "latent up", "k_wr", "dense ffn", "head", "argmax"};
-        double tot = 0; for (int i = 0; i < 21; ++i) tot += E.cat_ms[i];
-        for (int i = 0; i < 21; ++i) if (E.cat_ms[i] > 0) fprintf(stderr, "  %-14s %6.3f ms/token %5.1f %%\n", nm[i], E.cat_ms[i] / n, 100 * E.cat_ms[i] / tot);
+                                   "route gemv", "k_route", "shared w1+w2", "-", "experts", "moe_fin", "latent up", "k_wr", "dense ffn", "head", "argmax", "between steps"};
+        double tot = 0; for (int i = 0; i < 22; ++i) tot += E.cat_ms[i];
+        for (int i = 0; i < 22; ++i) if (E.cat_ms[i] > 0) fprintf(stderr, "  %-14s %6.3f ms/token %5.1f %%\n", nm[i], E.cat_ms[i] / n, 100 * E.cat_ms[i] / tot);
         fprintf(stderr, "  total          %6.3f ms/token\n", tot / n);
     }
     if (!E.prof_out.empty()) {
