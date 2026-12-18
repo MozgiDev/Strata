@@ -509,7 +509,8 @@ __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __r
 /// Top 10 of sigmoid(logit) + bias, the weights, the split between VRAM and the host, and the message to the host.
 /// rt: [T][1280], 512 logits then the latent.  ent_slot / ent_w: [T][10]; acc is cleared.
 __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ bias, const int16_t* __restrict__ slot, HostOut* H,
-                        const Ctl* C, int* __restrict__ ent_slot, float* __restrict__ ent_w, float* __restrict__ acc, int* __restrict__ ent_exp = nullptr, bool sig = true) {
+                        const Ctl* C, int* __restrict__ ent_slot, float* __restrict__ ent_w, float* __restrict__ acc, int* __restrict__ ent_exp = nullptr, bool sig = true,
+                        float skip_thr = 0.f, int max_skip = 0, bool renorm = false) {
     __shared__ float sk[4], sv[kTopK];
     __shared__ int si[4], top[kTopK];
     const int t = blockIdx.x, id = threadIdx.x;   // 128 threads
@@ -543,10 +544,27 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
         }
         __syncthreads();
     }
+    // NC_SKIP: an expert the host would compute whose weight is below skip_thr is left out (at most max_skip per token,
+    // the lightest first); renorm scales the kept weights back to the full sum.  A skipped entry has weight 0.
+    __shared__ float sw[kTopK];
+    __shared__ int scand[kTopK], sskip[kTopK];
     if (id < kTopK) {
         float s = 0.f;
         for (int n = 0; n < kTopK; ++n) s += sv[n];
-        const float w = sv[id] / s * 3.16f;
+        sw[id] = sv[id] / s * 3.16f;
+        scand[id] = max_skip > 0 && slot[top[id]] < 0 && sw[id] < skip_thr;
+    }
+    __syncthreads();
+    if (id < kTopK) {
+        int rank = 0;
+        for (int n = 0; n < kTopK; ++n) rank += scand[n] && (sw[n] < sw[id] || (sw[n] == sw[id] && n < id));
+        sskip[id] = scand[id] && rank < max_skip;
+    }
+    __syncthreads();
+    if (id < kTopK) {
+        float kept = 0.f;
+        for (int n = 0; n < kTopK; ++n) kept += sskip[n] ? 0.f : sw[n];
+        const float w = sskip[id] ? 0.f : sw[id] * (renorm ? 3.16f / kept : 1.f);
         const int e = top[id], sl = slot[e];
         ent_slot[t * kTopK + id] = sl;
         if (ent_exp) ent_exp[t * kTopK + id] = e;

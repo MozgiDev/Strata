@@ -123,6 +123,7 @@ struct Engine {
     size_t dense_bytes = 0;
     float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin;
     int *ent_exp = nullptr, zc_n = 0;
+    float skip_thr = 0.f; int skip_max = 0; bool skip_renorm = false; int64_t n_skip = 0;   // NC_SKIP
     std::vector<const uint8_t*> zt_host; const uint8_t** zt = nullptr;   // NC_ZC: experts per layer the card reads over PCIe
     int *ent_slot, *sel, *cand_cnt = nullptr; HostCand* HC = nullptr;
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
@@ -269,6 +270,12 @@ struct Engine {
         ex.join();
         fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
         cpu.reset(new CpuPool(env_int("NC_THREADS", 0)));
+        if (const char* s = getenv("NC_SKIP")) {   // NC_SKIP=threshold[,max per token[,renorm]] e.g. 0.15,2,1
+            skip_thr = (float) atof(s); skip_max = kTopK; int mx = 0, rn = 0;
+            if (const char* c = strchr(s, ',')) { mx = atoi(c + 1); skip_max = mx; if (const char* c2 = strchr(c + 1, ',')) rn = atoi(c2 + 1); }
+            skip_renorm = rn != 0;
+            fprintf(stderr, "expert skip: host experts under weight %.3f, at most %d per token%s\n", skip_thr, skip_max, skip_renorm ? ", kept weights rescaled" : "");
+        }
         zc_n = env_int("NC_EXP", 3) == 3 ? std::min(8, env_int("NC_ZC", 0)) : 0;   // only the k_exp*m kernels know the lane
         if (zc_n) {
             // the card reads the registered pieces through their card addresses
@@ -400,7 +407,8 @@ struct Engine {
         gv(l.route, 0, xs, kDim, rt, 1280, T);
         P(11);
         const int lim = zc_n > 0 ? (int) std::min<int64_t>(kExperts, std::max<int64_t>(0, (int64_t) (reg_end / kRec) - (int64_t) l.mi * kExperts)) : 0;
-        k_route<<<T, 128, 0, st>>>(rt, l.bias, slot_tab + (size_t) l.mi * kExperts, HO + l.mi, C, ent_slot, ent_w, acc, ent_exp, lim == 0);
+        k_route<<<T, 128, 0, st>>>(rt, l.bias, slot_tab + (size_t) l.mi * kExperts, HO + l.mi, C, ent_slot, ent_w, acc, ent_exp, lim == 0,
+                                   skip_thr, skip_max, skip_renorm);
         if (lim > 0) k_zc<<<1, 32, 0, st>>>(ent_slot, ent_exp, HO + l.mi, C, T, zc_n, lim);
         if (pred && l.mi + 1 < 28 && env_int("NC_PRED_EARLY", 0)) enqueue_pred(l, T);
     }
@@ -530,6 +538,7 @@ struct Engine {
         for (int t = 0; t < T; ++t)
             for (int k = 0; k < kTopK; ++k) {
                 const int e = H.id[t][k]; ++n_used;
+                if (e >= 0 && H.w[t][k] == 0.f) { ++n_skip; ++n_miss; if (!prof_out.empty()) prof_out[(size_t) mi * kExperts + e] += 1.f; continue; }
                 if (!prof_out.empty()) prof_out[(size_t) mi * kExperts + (e < 0 ? -1 - e : e)] += 1.f;
                 if (e < 0) continue;
                 ++n_miss;
@@ -747,7 +756,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 22; ++i) if (E.cat_ms[i] > 0) fprintf(stderr, "  prompt group %2d %9.1f ms %5.1f %%\n", i, E.cat_ms[i], 100 * E.cat_ms[i] / tot);
     }
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
-    E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0; E.t_pf = 0;
+    E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0; E.t_pf = 0; E.n_skip = 0;
     t0 = Clock::now();
     // NC_MTP=1: one draft from the MTP block, checked in a window of two.  The text is the same as without it.
     const bool use_mtp = env_int("NC_MTP", 0) != 0;
@@ -781,6 +790,7 @@ int main(int argc, char** argv) {
             n / ms * 1e3, ms / n, E.t_wait / n, E.t_cpu / n, E.t_tail / n, 100.0 - 100.0 * (double) E.n_miss / (double) std::max<int64_t>(1, E.n_used), (double) E.n_up / n);
     if (E.dyn_up) fprintf(stderr, "copies: planning %.3f ms per token; the next step waited %.2f ms per token for them (NC_UPSYNC=1 to measure)\n", E.t_flush / n, E.t_upwait / n);
     if (use_mtp) fprintf(stderr, "MTP: %lld drafts, %.1f %% accepted, %.2f tokens per step\n", (long long) n_draft, 100.0 * n_acc / std::max<int64_t>(1, n_draft), (double) n / std::max<int64_t>(1, E.n_steps));
+    if (E.skip_max) fprintf(stderr, "expert skip: %.1f host experts skipped per token (%.1f %% of routed)\n", (double) E.n_skip / n, 100.0 * E.n_skip / std::max<int64_t>(1, E.n_used));
     if (E.pf_n) fprintf(stderr, "preload: %d guessed experts per layer, %.2f ms per token\n", E.pf_n, E.t_pf / n);
     if (E.pred && E.pr_n)
         fprintf(stderr, "prediction: %.1f %% of host experts in the guessed top 10, %.1f %% in the top 16; %.1f guessed experts not in VRAM per layer, %.1f host experts per layer\n",
