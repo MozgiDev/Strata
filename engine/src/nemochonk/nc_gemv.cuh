@@ -301,6 +301,9 @@ inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, i
     const int groups = (rows + 31) / 32;
     int ks = 1;
     while (ks < 8 && groups * ks < 1536) ks *= 2;
+    // NC_GV_KS2: with T >= 2 and x staged in more than 16 KB, at most this many warps per row group
+    static const int ks2 = getenv("NC_GV_KS2") ? atoi(getenv("NC_GV_KS2")) : 4;
+    if (SH && T >= 2 && (size_t) T * cols * 4 > 16384) ks = std::min(ks, ks2);
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = SH ? std::max((size_t) T * cols * 4, red) : (ks > 1 ? red : 0);
     switch (ks) {
@@ -315,7 +318,10 @@ inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, in
     static const int v = getenv("NC_GV1") ? 1 : 2;
     if (v == 2) {
         static const bool v3 = !getenv("NC_GV3_OFF");
-        if (T * cols <= 12288) gemv2_launch<B, T, ACT, true>(W, x, ldx, y, ldy, rows, cols, nc, st);
+        // NC_GV_SHMAX (floats): above it x stays in global memory (staging 32 KB per block left 3 blocks per SM)
+        static const int shmax = getenv("NC_GV_SHMAX") ? atoi(getenv("NC_GV_SHMAX")) : 12288;
+        if (T * cols <= shmax) gemv2_launch<B, T, ACT, true>(W, x, ldx, y, ldy, rows, cols, nc, st);
+        else if (T * cols <= 12288) gemv2_launch<B, T, ACT, false>(W, x, ldx, y, ldy, rows, cols, nc, st);
         else if (v3) gemv3_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st);
         else gemv2_launch<B, T, ACT, false>(W, x, ldx, y, ldy, rows, cols, nc, st);
         return;

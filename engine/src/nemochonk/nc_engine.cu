@@ -145,7 +145,7 @@ struct Engine {
     float *hemb, *hlogits; unsigned long long* hbest;
     uint8_t* experts = nullptr; bool pinned = false; size_t reg_end = 0;   // experts below reg_end are page-locked
     uint8_t* stage = nullptr; int n_stage = 0;
-    float lay_ema[32] = {};                 // host time per MoE layer and step (us), averaged: NC_XL takes slots from the layers with time to spare
+    float lay_ema[32] = {}, lay_win[32] = {}, lay_cwait[32] = {}; unsigned long long lay_troute[32] = {};                 // host time per MoE layer and step (us), averaged: NC_XL takes slots from the layers with time to spare
     // the adaptive cache (NC_UP > 0): after each layer, up to NC_UP experts the host just computed are copied into the
     // slots of that layer's least used resident experts; the copies run on the copy engine while the card works
     int dyn_up = 0; float dyn_decay = 0.97f; std::vector<float> score; cudaEvent_t ev_up = nullptr; int64_t n_up = 0, up_at_step = 0;
@@ -268,7 +268,7 @@ struct Engine {
         mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
         ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw); qlin = dev<float>(T * kQkvRow);
         cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
-        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrp); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
+        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         pf_n = std::min(kPred, env_int("NC_PF", 0));
@@ -532,7 +532,7 @@ struct Engine {
                     k_exp1m<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
                     k_exp2m<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
                 } else {
-                    k_groups<<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
                     k_exp1m<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
                     k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
@@ -540,8 +540,12 @@ struct Engine {
                 if (T <= 4) {
                     k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
                     k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
+                } else if (env_int("NC_GRP", 16) >= 16) {   // long windows: up to 16 tokens per expert read
+                    k_groups<16><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_exp1q<16><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
+                    k_exp2q<16><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 } else {
-                    k_groups<<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
                     k_exp1q<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
                     k_exp2q<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
@@ -681,6 +685,14 @@ struct Engine {
                     die("the card stopped before MoE layer " + std::to_string(mi) + ": " + cudaGetErrorString(cudaGetLastError()));
             }
         t_wait_last = ms_since(a); t_wait += t_wait_last; a = Clock::now();
+        {   // the card's window for this layer (router -> k_moe_fin) and its wait, from the last step that ran it
+            const unsigned long long r = lay_troute[mi], f0 = HI[mi].t_fin0, f1 = HI[mi].t_fin1;
+            if (r && f0 > r && f1 >= f0 && f0 - r < 20000000ull) {
+                lay_win[mi] = 0.9f * lay_win[mi] + 0.1f * (float) ((f0 - r) / 1000.0);
+                lay_cwait[mi] = 0.9f * lay_cwait[mi] + 0.1f * (float) ((f1 - f0) / 1000.0);
+            }
+            lay_troute[mi] = H.t_route;
+        }
         if (tl_on) tl_host.push_back({0, a});
         static std::vector<CpuJob> jv((size_t) kMaxJobs);
         CpuJob* j = jv.data(); int n = 0; int16_t at[kExperts]; memset(at, -1, sizeof at);
@@ -773,7 +785,7 @@ struct Engine {
         // time stays under NC_XL_W - NC_XL_MARGIN (the card would not wait there); otherwise slots stay in their layer
         static const int xl = env_int("NC_XL", 1);
         static const float xw = (float) env_int("NC_XL_W", 300), xm = (float) env_int("NC_XL_MARGIN", 80);
-        static const int xmin = env_int("NC_XL_MIN", 16);
+        static const int xmin = env_int("NC_XL_MIN", 16), xcw = env_int("NC_XL_CW", 15);
         int dmin[32], dres[32];
         auto donor_scan = [&](int L) {
             const float* sc = score.data() + (size_t) L * kExperts; const int16_t* hs = hslot + (size_t) L * kExperts;
@@ -797,10 +809,13 @@ struct Engine {
                 int v = -1;
                 for (int i = 0; i < kExperts; ++i) if (hs[i] >= 0 && !u[i] && (v < 0 || sc[i] < sc[v])) v = i;
                 int dl = -1;
-                if (xl && lay_ema[mi] > xw) {
+                static const int xmode = env_int("NC_XL_MODE", 1);   // 1: the card's measured waits and windows; 0: NC_XL_W
+                auto critical = [&](int L) { return xmode ? lay_cwait[L] > (float) xcw : lay_ema[L] > xw; };
+                auto donor = [&](int L) { return xmode ? lay_win[L] - lay_ema[L] > xm && lay_cwait[L] < 5.f : lay_ema[L] < xw - xm; };
+                if (xl && critical(mi)) {
                     if (!scanned) { for (int L = 0; L < n_moe; ++L) donor_scan(L); scanned = true; }
                     for (int L = 0; L < n_moe; ++L) {
-                        if (L == mi || dmin[L] < 0 || dres[L] <= xmin || lay_ema[L] >= xw - xm) continue;
+                        if (L == mi || dmin[L] < 0 || dres[L] <= xmin || !donor(L)) continue;
                         const float s = score[(size_t) L * kExperts + dmin[L]];
                         if (dl < 0 || s < score[(size_t) dl * kExperts + dmin[dl]]) dl = L;
                     }
@@ -838,10 +853,13 @@ struct Engine {
     }
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
     double lay_ms[32] = {}, lay_wait[32] = {}, t_wait_last = 0; int64_t lay_jobs[32] = {};
+    double tl_sum[4] = {}; int tl_cnt = 0;
     bool tl_on = false; std::vector<std::pair<int, Clock::time_point>> tl_host;
     void step(const int* tok, int T) {
+        const auto s0 = Clock::now();
         static const int tl_at = env_int("NC_TL", 0);   // timing test: the card's and the host's times in step NC_TL of the decode
-        tl_on = tl_at > 0 && n_steps == tl_at;
+        static const int tl_every = env_int("NC_TL_EVERY", 0);   // the same, every k-th step, summed (printed at the end)
+        tl_on = (tl_at > 0 && n_steps == tl_at) || (tl_every > 0 && n_steps > 50 && n_steps % tl_every == 0);
         { const int on = tl_on ? 1 : 0, z = 0; CK(cudaMemcpyToSymbolAsync(g_tl_on, &on, 4, 0, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyToSymbolAsync(g_tl_n, &z, 4, 0, cudaMemcpyHostToDevice, st)); }
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = commit; up_at_step = n_up;
         static const int nocpu2 = env_int("NC_NOCPU", 0);   // 2: timing test, the card never waits for the host
@@ -892,21 +910,35 @@ struct Engine {
             unsigned long long g[4096][2]; int gn = 0;
             CK(cudaMemcpyFromSymbol(&gn, g_tl_n, 4)); CK(cudaMemcpyFromSymbol(g, g_tl, sizeof g));
             gn = std::min(gn, 4096);
+            {   // sums: card waits in k_moe_fin, card time before the first router, after the last k_moe_fin
+                double w = 0, pre = 0, post = 0; unsigned long long first = 0, last = 0;
+                for (int i = 0; i < gn; ++i) {
+                    if (g[i][0] == 1) { for (int k = i + 1; k < gn; ++k) if (g[k][0] == 2) { w += (g[k][1] - g[i][1]) / 1000.0; break; } }
+                    if (g[i][0] == 0 && !first) first = g[i][1];
+                    if (g[i][0] == 2) last = g[i][1];
+                }
+                tl_sum[0] += w; tl_sum[1] += (last - first) / 1000.0; ++tl_cnt;
+                (void) pre; (void) post;
+            }
             FILE* f = fopen("tl.txt", "w");
             for (int i = 0; i < gn; ++i) fprintf(f, "card %llu %.3f\n", g[i][0], (g[i][1] - g[0][1]) / 1000.0);
             for (auto& h : tl_host) fprintf(f, "host %d %.3f\n", h.first, std::chrono::duration<double, std::micro>(h.second - tl_host[0].second).count());
             fclose(f); tl_host.clear(); tl_on = false;
         }
         spos = commit ? pos + T : pos; ++n_steps;
+        t_trunk += ms_since(s0);
     }
     /// The MTP block over the T rows of the last trunk step: tok_next[t] is the token after row t.  Same pos as that step.
+    double t_trunk = 0, t_mtp = 0;
     void mtp_step(const int* tok_next, int T) {
+        const auto m0 = Clock::now();
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->commit = 0;
         head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok_next, T);
         launch(100 + T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
+        t_mtp += ms_since(m0);
     }
     int best_of(int t) const { return (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
 };
@@ -999,7 +1031,7 @@ int main(int argc, char** argv) {
     }
     std::fill(E.cat_ms, E.cat_ms + 32, 0.0);
     E.t_wait = E.t_cpu = E.t_tail = E.t_upwait = E.t_flush = 0; E.n_miss = E.n_used = E.n_steps = E.n_jobs = E.n_up = 0; E.t_pf = 0; E.n_skip = 0;
-    std::fill(E.lay_ms, E.lay_ms + 32, 0.0); std::fill(E.lay_wait, E.lay_wait + 32, 0.0); std::fill(E.lay_jobs, E.lay_jobs + 32, (int64_t) 0);
+    E.t_trunk = E.t_mtp = 0; std::fill(E.lay_ms, E.lay_ms + 32, 0.0); std::fill(E.lay_wait, E.lay_wait + 32, 0.0); std::fill(E.lay_jobs, E.lay_jobs + 32, (int64_t) 0);
     t0 = Clock::now();
     // NC_MTP=1: one draft from the MTP block, checked in a window of two.  The text is the same as without it.
     const bool use_mtp = env_int("NC_MTP", 0) != 0;
@@ -1047,6 +1079,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "layer %2d: %3d slots, %5.2f host experts, host %6.1f us, waited %6.1f us per step\n", m, held, E.lay_jobs[m] / st, 1000 * E.lay_ms[m] / st, 1000 * E.lay_wait[m] / st);
         }
     }
+    if (E.tl_cnt) fprintf(stderr, "timeline over %d steps: the card waited for the host %.0f us per step; first router to last MoE end %.0f us\n", E.tl_cnt, E.tl_sum[0] / E.tl_cnt, E.tl_sum[1] / E.tl_cnt);
+    if (use_mtp) fprintf(stderr, "per step: trunk %.2f ms, MTP block %.2f ms\n", E.t_trunk / std::max<int64_t>(1, E.n_steps), E.t_mtp / std::max<int64_t>(1, E.n_steps));
     if (use_mtp) fprintf(stderr, "MTP: %lld drafts, %.1f %% accepted, %.2f tokens per step\n", (long long) n_draft, 100.0 * n_acc / std::max<int64_t>(1, n_draft), (double) n / std::max<int64_t>(1, E.n_steps));
     if (E.skip_max) fprintf(stderr, "expert skip: %.1f host experts skipped per token (%.1f %% of routed)\n", (double) E.n_skip / n, 100.0 * E.n_skip / std::max<int64_t>(1, E.n_used));
     if (E.pf_n) fprintf(stderr, "preload: %d guessed experts per layer, %.2f ms per token\n", E.pf_n, E.t_pf / n);

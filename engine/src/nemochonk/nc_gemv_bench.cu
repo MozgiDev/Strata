@@ -7,7 +7,7 @@
 #include <vector>
 using namespace nemochonk;
 int main() {
-    struct Sh { const char* n; int r, c; } sh[] = {{"gdp in", 18528, 3072}, {"gdp out", 3072, 1536}, {"shared w1", 4096, 3072}, {"shared w2", 3072, 4096}, {"head/4", 65536, 3072}, {"ffn w1", 12288, 3072}, {"ffn w2", 3072, 12288}};
+    struct Sh { const char* n; int r, c; } sh[] = {{"gdp in", 18528, 3072}, {"gdp out", 3072, 1536}, {"route", 1280, 3072}, {"latent up", 3072, 768}, {"mqa out", 3072, 4096}, {"shared w1", 4096, 3072}, {"shared w2", 3072, 4096}, {"head/4", 65536, 3072}, {"ffn w1", 12288, 3072}, {"ffn w2", 3072, 12288}};
     std::mt19937 g(1); std::normal_distribution<float> nd(0, 1);
     float *x, *y; cudaMalloc(&x, 128 * 12288 * 4); cudaMalloc(&y, (size_t) 128 * 65536 * 4);
     std::vector<float> hx(128 * 12288); for (auto& v : hx) v = nd(g);
