@@ -122,8 +122,9 @@ struct Engine {
     float *mtp_ne = nullptr, *mtp_nh = nullptr;
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
-    float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *ent_w, *rawlin, *qlin;
-    int *grp_n = nullptr, *grp_e = nullptr;   // long windows: the card experts' token groups (k_groups)
+    float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *att_exp, *ent_w, *rawlin, *qlin;
+    uint8_t *scratch = nullptr, *hq = nullptr; float *hd = nullptr;
+    int *grp_n = nullptr, *grp_e = nullptr, *grp_slot = nullptr, *grp_cnt = nullptr;   // long windows: the card experts' token groups (k_groups)
     bool commit = false; int head_off = 0;   // commit: the window is a prompt (Ctl::commit); head_off: a window past kHeadRows has its head on the last row only
     int *ent_exp = nullptr, zc_n = 0;
     float skip_thr = 0.f; int skip_max = 0; bool skip_renorm = false; int64_t n_skip = 0;   // NC_SKIP
@@ -302,12 +303,51 @@ struct Engine {
         const size_t T = (size_t) maxT;
         gemm8_init(128, 12288);   // the int8 GEMM's quantized x: 128 rows of up to 12288 columns
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
-        mix = dev<float>(T * kDim); h1 = dev<float>(T * 12288); sh = dev<float>(T * kDim); acc = dev<float>(T * kLat); z = dev<float>(T * kLat);
-        up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>((size_t) kHeadRows * 262144);
-        mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) T * kTopK * kHid);
-        ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw); qlin = dev<float>(T * kQkvRow);
+        acc = dev<float>(T * kLat); z = dev<float>(T * kLat); hid = dev<float>(T * kDim);
+        // Alias phase-exclusive scratch buffers (GDP mixer / MQA mixer / MoE+FFN / MTP init / Head) in one VRAM arena
+        auto al256 = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+        const bool exp_u8 = env_int("NC_EXP", 4) == 4;
+        const bool dbg_idx = getenv("NC_DBG_IDX") != nullptr;
+        const size_t sz_mix = al256(T * kDim * 4);
+        const size_t sz_att_gdp = al256(T * 1536 * 4), sz_rawlin = al256(T * kRaw * 4), sz_qlin = al256(T * kQkvRow * 4);
+        const size_t sz_att_mqa = al256(T * 4096 * 4), sz_mq = al256(T * kMqaRows * 4), sz_xn = al256(T * kDim * 4),
+                     sz_iqv = al256(T * 512 * 4), sz_part = al256((size_t) kHeadRows * kAttBlocks * kAttPart * 4),
+                     sz_isc = al256((size_t) kHeadRows * ctx * 4);
+        const size_t sz_sh = al256(T * kDim * 4), sz_up2 = al256(T * kDim * 4), sz_h1 = al256(T * 12288 * 4),
+                     sz_hq = al256(T * kTopK * kHid), sz_hd = al256(T * kTopK * (kHid / 32) * 4),
+                     sz_att_exp = al256(T * kTopK * kHid * 4);
+        const size_t sz_eh = al256(T * 2 * kDim * 4), sz_logits = al256((size_t) kHeadRows * 262144 * 4);
+        const size_t ph_gdp = sz_mix + sz_att_gdp + sz_rawlin + sz_qlin;
+        const size_t ph_mqa = sz_mix + sz_att_mqa + (dbg_idx ? 0 : sz_mq + sz_iqv + sz_isc) + sz_xn + sz_part;
+        const size_t ph_moe = sz_sh + sz_up2 + sz_h1 + (exp_u8 ? sz_hq + sz_hd : sz_att_exp);
+        const size_t ph_mtp = sz_mix + sz_eh;
+        const size_t arena = std::max({ph_gdp, ph_mqa, ph_moe, ph_mtp, sz_logits});
+        scratch = dev<uint8_t>(arena);
+        // Phase A (GDP): mix | att (GDP) | rawlin | qlin
+        mix = (float*) scratch;
+        att = (float*) (scratch + sz_mix);
+        rawlin = (float*) (scratch + sz_mix + sz_att_gdp);
+        qlin = (float*) (scratch + sz_mix + sz_att_gdp + sz_rawlin);
+        // Phase B (MQA): mix | att (MQA) | xn | part | [mq | iqv | isc]
+        size_t o = sz_mix + sz_att_mqa;
+        xn = (float*) (scratch + o); o += sz_xn;
+        part = (float*) (scratch + o); o += sz_part;
+        if (dbg_idx) { mq = dev<float>(T * kMqaRows); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); }
+        else { mq = (float*) (scratch + o); o += sz_mq; iqv = (float*) (scratch + o); o += sz_iqv; isc = (float*) (scratch + o); }
+        // Phase C (MoE / Dense FFN): sh | up2 | h1 | (hq + hd  or  att_exp)
+        sh = (float*) scratch;
+        up2 = (float*) (scratch + sz_sh);
+        h1 = (float*) (scratch + sz_sh + sz_up2);
+        hq = scratch + sz_sh + sz_up2 + sz_h1;
+        hd = (float*) (hq + sz_hq);
+        att_exp = (float*) hq;   // legacy NC_EXP != 4 float hidden buffer (disjoint from mixer's att)
+        // Phase D (MTP init): mix | eh
+        eh = (float*) (scratch + sz_mix);
+        // Phase E (Head): logits
+        logits = (float*) scratch;
+        ent_w = dev<float>(kEnt);
         cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); cand_cnt_d = dev<int>(kHeadRows); HCd = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
-        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
+        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_slot = dev<int>(kEnt); grp_cnt = dev<int>(1); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         pf_n = std::min(kPred, env_int("NC_PF", 0));
@@ -580,35 +620,40 @@ struct Engine {
             static const int ev = env_int("NC_EXP", 4);
             if (ev == 3) {
                 if (T <= 4) {   // short windows: groups of 4 (less shared memory, more blocks per SM)
-                    k_exp1m<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
-                    k_exp2m<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
+                    k_exp1m<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att_exp, zt, l.mi * kExperts);
+                    k_exp2m<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att_exp, acc, zt, l.mi * kExperts);
                 } else {
                     k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
-                    k_exp1m<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
-                    k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                    k_exp1m<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att_exp, zt, l.mi * kExperts, grp_n, grp_e);
+                    k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att_exp, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
             } else if (ev == 4) {
-                if (T <= 4) {
-                    k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
-                    k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
-                } else if (env_int("NC_GRP", 16) >= 16) {   // long windows: up to 16 tokens per expert read
-                    k_groups<16><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
+                if (T <= 2) {
+                    k_exp1q<2><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts);
+                    k_exp2q<2><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                } else if (T <= 4) {
+                    k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts);
+                    k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                } else if (env_int("NC_GRP", 16) >= 16) {   // long windows: compacted active groups (up to 16 tokens per expert read)
+                    const int ne = T * kTopK, max_g = std::min(ne, kExperts + ne / 16);
+                    k_groups<16><<<1, 1024, 0, st>>>(ent_slot, ne, grp_n, grp_e, grp_ord, grp_rk, grp_slot, grp_cnt);
                     static const bool r2 = env_int("NC_EXPR2", 1) != 0;
-                    if (r2) k_exp1q2<16><<<T * kTopK * 8, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
-                    else k_exp1q<16><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
-                    if (r2) k_exp2q2<16><<<T * kTopK * 2 * kE2Parts, 192, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
-                    else k_exp2q<16><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                    if (r2) k_exp1q2<16><<<max_g * 8, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
+                    else k_exp1q<16><<<max_g * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
+                    if (r2) k_exp2q2<16><<<max_g * 2 * kE2Parts, 192, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
+                    else k_exp2q<16><<<max_g * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
                 } else {
-                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
-                    k_exp1q<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
-                    k_exp2q<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                    const int ne = T * kTopK, max_g = std::min(ne, kExperts + ne / 8);
+                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, ne, grp_n, grp_e, grp_ord, grp_rk, grp_slot, grp_cnt);
+                    k_exp1q<8><<<max_g * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
+                    k_exp2q<8><<<max_g * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
                 }
             } else if (ev == 1) {
-                k_exp1<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att);
-                k_exp2<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
+                k_exp1<<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att_exp);
+                k_exp2<<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att_exp, acc);
             } else {
-                k_exp1v<<<T * kTopK * 32, 256, 0, st>>>(pool, ent_slot, rt, att);
-                k_exp2v<<<T * kTopK * 6 * kE2vParts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc);
+                k_exp1v<<<T * kTopK * 32, 256, 0, st>>>(pool, ent_slot, rt, att_exp);
+                k_exp2v<<<T * kTopK * 6 * kE2vParts, 256, 0, st>>>(pool, ent_slot, ent_w, att_exp, acc);
             }
         }
         // the card would wait for the host here anyway
@@ -937,7 +982,7 @@ struct Engine {
         static const int tl_at = env_int("NC_TL", 0);   // timing test: the card's and the host's times in step NC_TL of the decode
         static const int tl_every = env_int("NC_TL_EVERY", 0);   // the same, every k-th step, summed (printed at the end)
         tl_on = (tl_at > 0 && n_steps == tl_at) || (tl_every > 0 && n_steps > 50 && n_steps % tl_every == 0);
-        { const int on = tl_on ? 1 : 0, z = 0; CK(cudaMemcpyToSymbolAsync(g_tl_on, &on, 4, 0, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyToSymbolAsync(g_tl_n, &z, 4, 0, cudaMemcpyHostToDevice, st)); }
+        if (tl_at > 0 || tl_every > 0) { const int on = tl_on ? 1 : 0, z = 0; CK(cudaMemcpyToSymbolAsync(g_tl_on, &on, 4, 0, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyToSymbolAsync(g_tl_n, &z, 4, 0, cudaMemcpyHostToDevice, st)); }
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = commit; up_at_step = n_up;
         static const int nocpu2 = env_int("NC_NOCPU", 0);   // 2: timing test, the card never waits for the host
         if (nocpu2 == 2) for (int m = 0; m < n_moe; ++m) HI[m].seq = seq;

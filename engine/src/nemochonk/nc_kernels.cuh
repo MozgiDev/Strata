@@ -1315,17 +1315,19 @@ __device__ __forceinline__ void exp_rows(const uint8_t* codes, const uint8_t* sc
 }
 /// The entries that share entry e's slot, if e starts a group of up to kGrp of them (the 1st, 9th, ... to name the
 /// slot); 0 otherwise.  ne = T * kTopK.
-/// Long windows: the groups of up to kGrp entries per VRAM slot, computed once per layer (one block of 1024 threads):
-/// grp_n[e] = the group's size if e leads it, else 0; grp_e[e][j] its entries.  The exp kernels then skip the scan.
+/// Long windows: the groups of up to GS entries per VRAM slot, compacted into [0, *grp_cnt) (one block of 1024 threads):
+/// grp_slot[g] = VRAM slot, grp_n[g] = group size (1..GS), grp_e[g * kGrpMax + j] = entry indices.
 template <int GS>
 __global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slot, int ne, int* __restrict__ grp_n, int* __restrict__ grp_e,
-                                                 int* __restrict__ ord, int* __restrict__ rk) {
-    // version 2: rank of each entry among the entries of its slot (shared atomics), offsets by a prefix sum over the
-    // slots, then groups of GS consecutive ranks; the first of each group leads it.  (Version 1 compared every pair.)
-    constexpr int kS = 2048;   // slot ids (the pool has fewer slots; a larger id stays alone)
+                                                 int* __restrict__ ord, int* __restrict__ rk, int* __restrict__ grp_slot = nullptr, int* __restrict__ grp_cnt = nullptr) {
+    // version 2 + compaction: rank of each entry among the entries of its slot (shared atomics), prefix sum over slots,
+    // then compact groups of GS consecutive ranks so k_exp1/2 only launch over active groups instead of all `ne` entries.
+    constexpr int kS = 4096;   // slot ids (the pool has <= 2500 slots; a larger id stays alone)
     __shared__ int cnt[kS], off[kS];
-    __shared__ int part[1024];   // ord and rk (kEnt each) live in global memory: kMaxT 512 left no room here
+    __shared__ int part[1024];
+    __shared__ int out_cnt;
     const int tid = threadIdx.x;
+    if (tid == 0) out_cnt = 0;
     for (int i = tid; i < kS; i += 1024) cnt[i] = 0;
     __syncthreads();
     for (int e = tid; e < ne; e += 1024) {
@@ -1333,7 +1335,7 @@ __global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slo
         rk[e] = s >= 0 && s < kS ? atomicAdd(&cnt[s], 1) : -1;
     }
     __syncthreads();
-    // exclusive prefix sum of cnt: 4 per thread, then over the 1024 partial sums
+    // exclusive prefix sum of cnt: kS/1024 per thread, then over the 1024 partial sums
     int loc[kS / 1024], sum = 0;
 #pragma unroll
     for (int j = 0; j < kS / 1024; ++j) { loc[j] = sum; sum += cnt[tid * (kS / 1024) + j]; }
@@ -1351,15 +1353,32 @@ __global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slo
     __syncthreads();
     for (int e = tid; e < ne; e += 1024) if (rk[e] >= 0) ord[off[ent_slot[e]] + rk[e]] = e;
     __syncthreads();
-    for (int e = tid; e < ne; e += 1024) {
-        const int s = ent_slot[e], r = rk[e];
-        int n = 0;
-        if (s >= 0 && r < 0) { grp_e[e * kGrpMax] = e; n = 1; }          // a slot past the table: alone
-        else if (r >= 0 && r % GS == 0) {
-            n = min(GS, cnt[s] - r);
-            for (int j = 0; j < n; ++j) grp_e[e * kGrpMax + j] = ord[off[s] + r + j];
+    if (grp_cnt) {
+        for (int e = tid; e < ne; e += 1024) {
+            const int s = ent_slot[e], r = rk[e];
+            if (s >= 0 && r < 0) {
+                const int g = atomicAdd(&out_cnt, 1);
+                grp_slot[g] = s; grp_n[g] = 1; grp_e[g * kGrpMax] = e;
+            } else if (r >= 0 && r % GS == 0) {
+                const int n = min(GS, cnt[s] - r);
+                const int g = atomicAdd(&out_cnt, 1);
+                grp_slot[g] = s; grp_n[g] = n;
+                for (int j = 0; j < n; ++j) grp_e[g * kGrpMax + j] = ord[off[s] + r + j];
+            }
         }
-        grp_n[e] = n;
+        __syncthreads();
+        if (tid == 0) *grp_cnt = out_cnt;
+    } else {
+        for (int e = tid; e < ne; e += 1024) {
+            const int s = ent_slot[e], r = rk[e];
+            int n = 0;
+            if (s >= 0 && r < 0) { grp_e[e * kGrpMax] = e; n = 1; }
+            else if (r >= 0 && r % GS == 0) {
+                n = min(GS, cnt[s] - r);
+                for (int j = 0; j < n; ++j) grp_e[e * kGrpMax + j] = ord[off[s] + r + j];
+            }
+            grp_n[e] = n;
+        }
     }
 }
 template <int G>
@@ -1449,14 +1468,30 @@ __device__ __forceinline__ void quant_x8(const float* __restrict__ x, int n, int
         if ((w & 7) == 0) d[w >> 3] = dd;
     }
 }
-/// One row's blocks [b0, b1) for N inputs: xq (int8 words, ldq words per input, from block 0), xd (scales, ldd per input).
-template <int N>
+/// Signed int8 (4 bytes in a) dot unsigned uint8 (4 bytes in b), accumulated into c (native sm_61 instruction).
+__device__ __forceinline__ int dp4a_su(int s8, uint32_t u8, int c) {
+    int r;
+    asm("dp4a.s32.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(s8), "r"(u8), "r"(c));
+    return r;
+}
+/// Store crelu2(v) quantized directly to uint8 (0..255) per 32-lane warp (32 consecutive rows).
+__device__ __forceinline__ void store_hu8(float v, uint8_t* __restrict__ hq, float* __restrict__ hd, int entry, int row) {
+    v = crelu2(v);
+    float m = v;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float inv = m > 0.f ? 255.f / m : 0.f;
+    hq[(size_t) entry * kHid + row] = (uint8_t) __float2int_rn(v * inv);
+    if ((threadIdx.x & 31) == 0) hd[(size_t) entry * (kHid / 32) + (row >> 5)] = m * (1.f / 255.f);
+}
+/// One row's blocks [b0, b1) for N inputs: xq (int8 or uint8 words, ldq words per input, from block 0), xd (scales, ldd per input).
+template <int N, int G, bool XU8>
 __device__ __forceinline__ void exp_rowsQ(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const int* xq, int ldq,
-                                          const float* xd, int ldd, float (&y)[kGrpMax]) {
+                                          const float* xd, int ldd, float (&y)[G]) {
     const uint32_t* c = (const uint32_t*) (codes + (size_t) (row >> 4) * CB * 256) + (row & 15) + b0 * 64;
     const uint8_t* s = sc + (size_t) (row >> 4) * CB * 16 + (row & 15) + b0 * 16;
 #pragma unroll
-    for (int j = 0; j < kGrpMax; ++j) y[j] = 0.f;
+    for (int j = 0; j < G; ++j) y[j] = 0.f;
     for (int b = b0; b < b1; ++b, c += 64, s += 16) {
         int a[N];
 #pragma unroll
@@ -1467,7 +1502,8 @@ __device__ __forceinline__ void exp_rowsQ(const uint8_t* codes, const uint8_t* s
 #pragma unroll
             for (int j = 0; j < N; ++j) {
                 const int2 xx = *(const int2*) (xq + j * ldq + b * 8 + 2 * k);
-                a[j] = __dp4a(v.x, xx.x, __dp4a(v.y, xx.y, a[j]));
+                if constexpr (XU8) a[j] = dp4a_su(v.x, (uint32_t) xx.x, dp4a_su(v.y, (uint32_t) xx.y, a[j]));
+                else a[j] = __dp4a(v.x, xx.x, __dp4a(v.y, xx.y, a[j]));
             }
         }
         const float sv = __uint_as_float((uint32_t) *s << 23) * 0.5f;
@@ -1475,61 +1511,89 @@ __device__ __forceinline__ void exp_rowsQ(const uint8_t* codes, const uint8_t* s
         for (int j = 0; j < N; ++j) y[j] = fmaf((float) a[j], sv * xd[j * ldd + b], y[j]);
     }
 }
+template <int G, bool XU8>
 __device__ __forceinline__ void exp_rowsQn(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const int* xq, int ldq,
-                                           const float* xd, int ldd, int n, float (&y)[kGrpMax]) {
-    switch (n) {
-        case 9: case 10: case 11: case 12: exp_rowsQ<12>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return;
-        case 13: case 14: case 15: case 16: exp_rowsQ<16>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return;
-        case 1: exp_rowsQ<1>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
-        case 2: exp_rowsQ<2>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
-        case 3: exp_rowsQ<3>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
-        case 4: exp_rowsQ<4>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
-        case 5: case 6: exp_rowsQ<6>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
-        default: exp_rowsQ<8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); break;
+                                           const float* xd, int ldd, int n, float (&y)[G]) {
+    if (n == 1) { exp_rowsQ<1, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+    if constexpr (G >= 2) if (n == 2) { exp_rowsQ<2, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+    if constexpr (G >= 4) {
+        if (n == 3) { exp_rowsQ<3, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+        if (n == 4) { exp_rowsQ<4, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+    }
+    if constexpr (G >= 8) {
+        if (n <= 6) { exp_rowsQ<6, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+        if (n <= 8) { exp_rowsQ<8, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+    }
+    if constexpr (G >= 16) {
+        if (n <= 12) { exp_rowsQ<12, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y); return; }
+        exp_rowsQ<16, G, XU8>(codes, sc, CB, row, b0, b1, xq, ldq, xd, ldd, y);
     }
 }
 template <int G>
-__global__ void __launch_bounds__(256) k_exp1q(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h,
-                                               const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr) {
-    const int e = blockIdx.x / 16, ne = gridDim.x / 16;
-    int ents[kGrpMax];
-    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
-    if (!n) return;
+__global__ void __launch_bounds__(256) k_exp1q(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt,
+                                               uint8_t* __restrict__ hq, float* __restrict__ hd,
+                                               const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr,
+                                               const int* grp_slot = nullptr, const int* grp_cnt = nullptr) {
+    const int g = blockIdx.x / 16, ne = gridDim.x / 16;
+    int ents[kGrpMax], n, sl;
+    if (grp_cnt) {
+        if (g >= *grp_cnt) return;
+        n = grp_n[g]; sl = grp_slot[g];
+        for (int j = 0; j < n; ++j) ents[j] = grp_e[g * kGrpMax + j];
+    } else {
+        n = exp_group<G>(ent_slot, g, ne, ents, grp_n, grp_e);
+        if (!n) return;
+        sl = ent_slot[g];
+    }
     __shared__ int xq[G * kLat / 4];
     __shared__ float xd[G * kLat / 32];
     for (int j = 0; j < n; ++j) {
-        // 192 words per input: threads 0-191 (whole warps: the shuffles stay inside groups of 8)
         if (threadIdx.x < kLat / 4) quant_x8(rt + (size_t) (ents[j] / kTopK) * 1280 + 512, kLat, xq + j * (kLat / 4), xd + j * (kLat / 32), kLat / 4);
     }
     __syncthreads();
     const int row = (blockIdx.x % 16) * 256 + threadIdx.x;
-    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]);
-    float y[kGrpMax];
-    exp_rowsQn(p, p + kW1Codes, 24, row, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y);
-    for (int j = 0; j < n; ++j) h[(size_t) ents[j] * kHid + row] = crelu2(y[j]);
+    const uint8_t* p = rec_of(pool, zt, lb, sl);
+    float y[G];
+    exp_rowsQn<G, false>(p, p + kW1Codes, 24, row, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y);
+    for (int j = 0; j < n; ++j) store_hu8(y[j], hq, hd, ents[j], row);
 }
 template <int G>
 __global__ void __launch_bounds__(256) k_exp2q(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
-                                               const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0,
-                                               const int* grp_n = nullptr, const int* grp_e = nullptr) {
-    const int per = 3 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
-    int ents[kGrpMax];
-    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
-    if (!n) return;
+                                               const uint8_t* __restrict__ hq, const float* __restrict__ hd, float* __restrict__ acc,
+                                               const uint8_t* const* zt = nullptr, int lb = 0,
+                                               const int* grp_n = nullptr, const int* grp_e = nullptr,
+                                               const int* grp_slot = nullptr, const int* grp_cnt = nullptr) {
+    const int per = 3 * kE2Parts, g = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
+    int ents[kGrpMax], n, sl;
+    if (grp_cnt) {
+        if (g >= *grp_cnt) return;
+        n = grp_n[g]; sl = grp_slot[g];
+        for (int j = 0; j < n; ++j) ents[j] = grp_e[g * kGrpMax + j];
+    } else {
+        n = exp_group<G>(ent_slot, g, ne, ents, grp_n, grp_e);
+        if (!n) return;
+        sl = ent_slot[g];
+    }
     constexpr int m = kHid / kE2Parts, nb = m / 32;
-    __shared__ int xq[G * m / 4];
+    __shared__ __align__(16) int xq[G * m / 4];
     __shared__ float xd[G * nb];
     const int part = z / 3, row = (z % 3) * 256 + threadIdx.x;
-    for (int j = 0; j < n; ++j) quant_x8(h + (size_t) ents[j] * kHid + part * m, m, xq + j * (m / 4), xd + j * nb, 256);
+    for (int i = threadIdx.x; i < n * (m / 16); i += 256) {
+        const int j = i / (m / 16), c4 = i % (m / 16);
+        ((uint4*) (xq + j * (m / 4)))[c4] = __ldg((const uint4*) (hq + (size_t) ents[j] * kHid + part * m) + c4);
+    }
+    for (int i = threadIdx.x; i < n * nb; i += 256) {
+        const int j = i / nb, b = i % nb;
+        xd[j * nb + b] = __ldg(hd + (size_t) ents[j] * (kHid / 32) + part * nb + b);
+    }
     __syncthreads();
-    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]) + kRec / 2;
-    float y[kGrpMax];
-    // the blocks of this part: xq / xd start at the part's first block
-    exp_rowsQn(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y);
+    const uint8_t* p = rec_of(pool, zt, lb, sl) + kRec / 2;
+    float y[G];
+    exp_rowsQn<G, true>(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y);
     for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * ent_w[ents[j]]);
 }
 /// k_exp1q with two rows per thread (NC_EXPR2, long windows): each input word read from shared memory serves both rows.
-template <int N>
+template <int N, bool XU8>
 __device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* sc, int CB, int r0, int r1, int b0, int b1, const int* xq, int ldq,
                                            const float* xd, int ldd, float (&y0)[kGrpMax], float (&y1)[kGrpMax]) {
     const uint32_t* c0 = (const uint32_t*) (codes + (size_t) (r0 >> 4) * CB * 256) + (r0 & 15) + b0 * 64;
@@ -1537,7 +1601,7 @@ __device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* 
     const uint8_t* s0 = sc + (size_t) (r0 >> 4) * CB * 16 + (r0 & 15) + b0 * 16;
     const uint8_t* s1 = sc + (size_t) (r1 >> 4) * CB * 16 + (r1 & 15) + b0 * 16;
 #pragma unroll
-    for (int j = 0; j < kGrpMax; ++j) y0[j] = y1[j] = 0.f;
+    for (int j = 0; j < N; ++j) y0[j] = y1[j] = 0.f;
     for (int b = b0; b < b1; ++b, c0 += 64, c1 += 64, s0 += 16, s1 += 16) {
         int a0[N], a1[N];
 #pragma unroll
@@ -1548,8 +1612,13 @@ __device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* 
 #pragma unroll
             for (int j = 0; j < N; ++j) {
                 const int2 xx = *(const int2*) (xq + j * ldq + b * 8 + 2 * k);
-                a0[j] = __dp4a(v0.x, xx.x, __dp4a(v0.y, xx.y, a0[j]));
-                a1[j] = __dp4a(v1.x, xx.x, __dp4a(v1.y, xx.y, a1[j]));
+                if constexpr (XU8) {
+                    a0[j] = dp4a_su(v0.x, (uint32_t) xx.x, dp4a_su(v0.y, (uint32_t) xx.y, a0[j]));
+                    a1[j] = dp4a_su(v1.x, (uint32_t) xx.x, dp4a_su(v1.y, (uint32_t) xx.y, a1[j]));
+                } else {
+                    a0[j] = __dp4a(v0.x, xx.x, __dp4a(v0.y, xx.y, a0[j]));
+                    a1[j] = __dp4a(v1.x, xx.x, __dp4a(v1.y, xx.y, a1[j]));
+                }
             }
         }
         const float sv0 = __uint_as_float((uint32_t) *s0 << 23) * 0.5f, sv1 = __uint_as_float((uint32_t) *s1 << 23) * 0.5f;
@@ -1557,48 +1626,64 @@ __device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* 
         for (int j = 0; j < N; ++j) { const float d = xd[j * ldd + b]; y0[j] = fmaf((float) a0[j], sv0 * d, y0[j]); y1[j] = fmaf((float) a1[j], sv1 * d, y1[j]); }
     }
 }
+template <bool XU8>
 __device__ __forceinline__ void exp_rowsQ2n(const uint8_t* codes, const uint8_t* sc, int CB, int r0, int r1, int b0, int b1, const int* xq, int ldq,
                                             const float* xd, int ldd, int n, float (&y0)[kGrpMax], float (&y1)[kGrpMax]) {
-    if (n <= 4) exp_rowsQ2<4>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
-    else if (n <= 8) exp_rowsQ2<8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
-    else exp_rowsQ2<16>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    if (n <= 2) exp_rowsQ2<2, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else if (n <= 4) exp_rowsQ2<4, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else if (n <= 6) exp_rowsQ2<6, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else if (n <= 8) exp_rowsQ2<8, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else if (n <= 12) exp_rowsQ2<12, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else exp_rowsQ2<16, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
 }
 template <int G>
-__global__ void __launch_bounds__(256) k_exp1q2(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h,
-                                                const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr) {
-    const int e = blockIdx.x / 8, ne = gridDim.x / 8;
+__global__ void __launch_bounds__(256) k_exp1q2(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt,
+                                                uint8_t* __restrict__ hq, float* __restrict__ hd,
+                                                const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr,
+                                                const int* grp_slot = nullptr, const int* grp_cnt = nullptr) {
+    const int g = blockIdx.x / 8;
+    if (g >= *grp_cnt) return;
+    const int n = grp_n[g], sl = grp_slot[g];
     int ents[kGrpMax];
-    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
-    if (!n) return;
-    __shared__ int xq[G * kLat / 4 + 2 * kLat / 4];   // + room: the N-rounded loops read up to 16 inputs
+    for (int j = 0; j < n; ++j) ents[j] = grp_e[g * kGrpMax + j];
+    __shared__ int xq[G * kLat / 4 + 2 * kLat / 4];
     __shared__ float xd[G * kLat / 32 + 2 * kLat / 32];
     for (int j = 0; j < n; ++j)
         if (threadIdx.x < kLat / 4) quant_x8(rt + (size_t) (ents[j] / kTopK) * 1280 + 512, kLat, xq + j * (kLat / 4), xd + j * (kLat / 32), kLat / 4);
     __syncthreads();
     const int r0 = (blockIdx.x % 8) * 512 + threadIdx.x, r1 = r0 + 256;
-    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]);
+    const uint8_t* p = rec_of(pool, zt, lb, sl);
     float y0[kGrpMax], y1[kGrpMax];
-    exp_rowsQ2n(p, p + kW1Codes, 24, r0, r1, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y0, y1);
-    for (int j = 0; j < n; ++j) { h[(size_t) ents[j] * kHid + r0] = crelu2(y0[j]); h[(size_t) ents[j] * kHid + r1] = crelu2(y1[j]); }
+    exp_rowsQ2n<false>(p, p + kW1Codes, 24, r0, r1, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y0, y1);
+    for (int j = 0; j < n; ++j) { store_hu8(y0[j], hq, hd, ents[j], r0); store_hu8(y1[j], hq, hd, ents[j], r1); }
 }
 template <int G>
 __global__ void __launch_bounds__(192) k_exp2q2(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
-                                                const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0,
-                                                const int* grp_n = nullptr, const int* grp_e = nullptr) {
-    // as k_exp2q, 192 threads with two rows each: 384 rows per block, two blocks per part
-    const int per = 2 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
+                                                const uint8_t* __restrict__ hq, const float* __restrict__ hd, float* __restrict__ acc,
+                                                const uint8_t* const* zt = nullptr, int lb = 0,
+                                                const int* grp_n = nullptr, const int* grp_e = nullptr,
+                                                const int* grp_slot = nullptr, const int* grp_cnt = nullptr) {
+    const int per = 2 * kE2Parts, g = blockIdx.x / per, z = blockIdx.x % per;
+    if (g >= *grp_cnt) return;
+    const int n = grp_n[g], sl = grp_slot[g];
     int ents[kGrpMax];
-    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
-    if (!n) return;
+    for (int j = 0; j < n; ++j) ents[j] = grp_e[g * kGrpMax + j];
     constexpr int m = kHid / kE2Parts, nb = m / 32;
-    __shared__ int xq[G * m / 4];
+    __shared__ __align__(16) int xq[G * m / 4];
     __shared__ float xd[G * nb];
     const int part = z / 2, r0 = (z % 2) * 384 + threadIdx.x, r1 = r0 + 192;
-    for (int j = 0; j < n; ++j) quant_x8(h + (size_t) ents[j] * kHid + part * m, m, xq + j * (m / 4), xd + j * nb, 192);
+    for (int i = threadIdx.x; i < n * (m / 16); i += 192) {
+        const int j = i / (m / 16), c4 = i % (m / 16);
+        ((uint4*) (xq + j * (m / 4)))[c4] = __ldg((const uint4*) (hq + (size_t) ents[j] * kHid + part * m) + c4);
+    }
+    for (int i = threadIdx.x; i < n * nb; i += 192) {
+        const int j = i / nb, b = i % nb;
+        xd[j * nb + b] = __ldg(hd + (size_t) ents[j] * (kHid / 32) + part * nb + b);
+    }
     __syncthreads();
-    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]) + kRec / 2;
+    const uint8_t* p = rec_of(pool, zt, lb, sl) + kRec / 2;
     float y0[kGrpMax], y1[kGrpMax];
-    exp_rowsQ2n(p, p + kW1Codes, 128, r0, r1, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y0, y1);
+    exp_rowsQ2n<true>(p, p + kW1Codes, 128, r0, r1, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y0, y1);
     for (int j = 0; j < n; ++j) {
         const float wt = ent_w[ents[j]];
         atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + r0, y0[j] * wt);
