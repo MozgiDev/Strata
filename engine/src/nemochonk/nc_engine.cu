@@ -109,7 +109,6 @@ __global__ void k_put64(const unsigned long long* d, unsigned long long* h, int 
     if (threadIdx.x < n) *(volatile unsigned long long*) (h + threadIdx.x) = d[threadIdx.x];
     __threadfence_system();
 }
-#include "nc_q3sim.inc"
 
 struct Engine {
     float* dbg = nullptr;
@@ -318,7 +317,6 @@ struct Engine {
         fprintf(stderr, "dense weights %.2f GiB in VRAM (%.1f s)\n", dense_bytes / 1073741824.0, ms_since(t0) / 1e3);
         ex.join();
         fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
-        if (const char* q = getenv("NC_Q3SIM")) q3sim(experts, q);
         cpu.reset(new CpuPool(env_int("NC_THREADS", 0)));
         if (const char* s = getenv("NC_SKIP")) {   // NC_SKIP=threshold[,max per token[,renorm]] e.g. 0.15,2,1
             skip_thr = (float) atof(s); skip_max = kTopK; int mx = 0, rn = 0;
