@@ -133,6 +133,7 @@ int serve(Engine& E, int win) {
         int max_new = 0;
         Sampling sp;
         std::vector<int> ids;
+        std::string emb_path;
         ss >> max_new;
         while (ss >> w) {
             const size_t e = w.find('=');
@@ -148,6 +149,7 @@ int serve(Engine& E, int win) {
             else if (k == "top_k") sp.top_k = atoi(v.c_str());
             else if (k == "min_p") sp.min_p = (float) atof(v.c_str());
             else if (k == "seed") { sp.has_seed = true; sp.seed = strtoull(v.c_str(), nullptr, 10); }
+            else if (k == "emb") emb_path = v;   // the images' rows (float32, kDim each, one per [IMG] token in order)
         }
         if (ids.empty() || (int) ids.size() + 2 >= E.ctx) {
             printf("ERR the prompt (%zu tokens) does not fit the context (%d)\n", ids.size(), E.ctx);
@@ -162,6 +164,23 @@ int serve(Engine& E, int win) {
         auto starts_with = [&](const std::vector<int>& a, int n) {
             return n > 0 && (int) a.size() >= n && (int) ids.size() > n && std::equal(a.begin(), a.begin() + n, ids.begin());
         };
+        // images: the [IMG] tokens (id 10) take the rows of the embeddings file in order
+        std::vector<float> img_rows; std::vector<int> img_at;
+        if (!emb_path.empty()) {
+            FILE* f = fopen(emb_path.c_str(), "rb");
+            if (f) {
+                fseek(f, 0, SEEK_END); const long nb = ftell(f); fseek(f, 0, SEEK_SET);
+                img_rows.resize((size_t) nb / 4);
+                if (fread(img_rows.data(), 4, img_rows.size(), f) != img_rows.size()) img_rows.clear();
+                fclose(f);
+            }
+            const int n_img = (int) (img_rows.size() / kDim);
+            img_at.assign(ids.size(), -1);
+            int r = 0;
+            for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 10 && r < n_img) img_at[i] = r++;
+            E.img_at = img_at.data(); E.img_at_n = (int64_t) img_at.size(); E.img_emb = img_rows.data();
+            fprintf(stderr, "images: %d [IMG] rows from %s\n", r, emb_path.c_str());
+        }
         int keep = 0;
         if (starts_with(seq, E.pos)) keep = E.pos;
         else if (sn.ok && starts_with(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
@@ -202,6 +221,7 @@ int serve(Engine& E, int win) {
             E.pos += T;
             i += (size_t) T;
         }
+        E.img_at = nullptr; E.img_at_n = 0; E.img_emb = nullptr;   // decoding writes no image token
         const double prompt_ms = ms_since(t0);
         snap_take(E, sn, ids);
         const auto t1 = Clock::now();

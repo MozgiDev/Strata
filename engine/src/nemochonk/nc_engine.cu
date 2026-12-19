@@ -733,8 +733,13 @@ struct Engine {
         }
         CK(cudaGraphLaunch(g, st)); cudaStreamQuery(st);
     }
-    void put_emb(const int* tok, int T) {
+    /// Images: img_at[p] >= 0 gives the row of img_emb that stands for the [IMG] token at position p (the vision
+    /// encoder's output, nc_server.py); shift 1 for the MTP block, whose row t holds the token at position + 1.
+    const int* img_at = nullptr; int64_t img_at_n = 0; const float* img_emb = nullptr;
+    void put_emb(const int* tok, int T, int shift = 0) {
         for (int t = 0; t < T; ++t) {
+            const int64_t p = (int64_t) pos + t + shift;
+            if (img_at && p < img_at_n && img_at[p] >= 0) { memcpy(hemb + (size_t) t * kDim, img_emb + (size_t) img_at[p] * kDim, sizeof(float) * kDim); continue; }
             const uint16_t* s = emb.data() + (size_t) tok[t] * kDim; float* d = hemb + (size_t) t * kDim;
             for (int i = 0; i < kDim; i += 16)
                 _mm512_storeu_ps(d + i, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*) (s + i))), 16)));
@@ -1017,7 +1022,7 @@ struct Engine {
         draft_last = true;
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->commit = 0;
         head_off = T > kHeadRows ? T - 1 : 0;
-        put_emb(tok_next, T);
+        put_emb(tok_next, T, 1);
         launch(100 + T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
         serve_moe(n_moe - 1, T);
         finish();

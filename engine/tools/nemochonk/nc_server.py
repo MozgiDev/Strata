@@ -28,7 +28,7 @@ WEB = Path(__file__).resolve().parents[3] / "terminal" / "serve" / "web"
 WEB_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
              ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2"}
 
-from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from mistral_common.protocol.instruct.messages import AssistantMessage, ImageChunk, SystemMessage, TextChunk, ToolMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
@@ -61,11 +61,13 @@ class Engine:
         log("engine ready, context", self.ctx)
         self.lock = threading.Lock()
 
-    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop) -> dict:
+    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop, emb: str | None = None) -> dict:
         """Runs one request; on_token(id) per token.  Returns the DONE fields.
         If on_token raises (the client went away), the engine is told to STOP and its output is read up to DONE before
         the exception goes on: the next request must not receive this one's tokens."""
         keys = " ".join(f"{k}={v}" for k, v in sampling.items() if v is not None)
+        if emb:
+            keys += f" emb={emb}"
         self.p.stdin.write(f"GEN {max_new} {keys} {','.join(map(str, ids))}\n".replace("  ", " "))
         self.p.stdin.flush()
         stopped, err = False, None
@@ -193,9 +195,46 @@ def text_of(content) -> str:
     for c in content:
         if isinstance(c, dict) and c.get("type") == "text":
             parts.append(c.get("text", ""))
-        elif isinstance(c, dict) and c.get("type") in ("image_url", "input_image"):
-            raise ValueError("pictures are not supported by this server yet")
     return "\n".join(parts)
+
+
+def load_picture(c: dict):
+    """An OpenAI image part (image_url / input_image: a data: URL, an http(s) URL or a local path) as a PIL image, no
+    larger than NC_VISION_MAX pixels on its longer side (the encoder's attention grows with the square of the patches)."""
+    import base64, io
+    from PIL import Image
+    u = c.get("image_url")
+    url = u.get("url") if isinstance(u, dict) else (u or c.get("url") or "")
+    if url.startswith("data:"):
+        img = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+    elif url.startswith(("http://", "https://")):
+        import urllib.request
+        img = Image.open(io.BytesIO(urllib.request.urlopen(url, timeout=60).read()))
+    else:
+        img = Image.open(url)
+    img = img.convert("RGB")
+    cap = int(os.environ.get("NC_VISION_MAX", "1024"))
+    if cap > 0 and max(img.size) > cap:
+        r = cap / max(img.size)
+        img = img.resize((max(28, round(img.size[0] * r)), max(28, round(img.size[1] * r))), Image.BICUBIC)
+    return img
+
+
+def user_content(content):
+    """A user message's content for mistral_common: plain text, or text and picture chunks in order."""
+    if content is None or isinstance(content, str):
+        return content or ""
+    if not any(isinstance(c, dict) and c.get("type") in ("image_url", "input_image") for c in content):
+        return text_of(content)
+    chunks = []
+    for c in content:
+        if not isinstance(c, dict):
+            continue
+        if c.get("type") == "text" and c.get("text"):
+            chunks.append(TextChunk(text=c["text"]))
+        elif c.get("type") in ("image_url", "input_image"):
+            chunks.append(ImageChunk(image=load_picture(c)))
+    return chunks
 
 
 def build_request(req: dict, default_effort: str) -> ChatCompletionRequest:
@@ -205,7 +244,7 @@ def build_request(req: dict, default_effort: str) -> ChatCompletionRequest:
         if role in ("system", "developer"):
             msgs.append(SystemMessage(content=text_of(m.get("content"))))
         elif role == "user":
-            msgs.append(UserMessage(content=text_of(m.get("content"))))
+            msgs.append(UserMessage(content=user_content(m.get("content"))))
         elif role == "assistant":
             calls = []
             for c in m.get("tool_calls") or []:
@@ -241,10 +280,50 @@ class Service:
         self.effort = cfg.get("reasoning_effort", "high")
         self.live = {"state": "idle", "tok_s": 0.0, "queued": 0}
         self.requests = []
+        # pictures: the image encoder (nc_vision.py) from the official checkpoint next to the tokenizer, loaded at the
+        # first picture (3.3 GB of RAM); its outputs are kept per picture for the next turns of a conversation
+        self.vision_dir = cfg.get("vision_dir", os.path.dirname(cfg["tokenizer"]))
+        self.vision_ok = bool(cfg.get("vision", True)) and os.path.exists(os.path.join(self.vision_dir, "consolidated.safetensors.index.json"))
+        self.vision = None
+        self.vision_lock = threading.Lock()
+        self.vision_cache: dict[str, "object"] = {}
+
+    def picture_rows(self, images) -> str | None:
+        """The [IMG] rows of all the request's pictures, in order, written to a file for the engine (None: no picture)."""
+        if not images:
+            return None
+        if not self.vision_ok:
+            raise ValueError("this server has no image encoder (the official checkpoint is not next to the tokenizer)")
+        import hashlib, tempfile
+        import numpy as np
+        rows = []
+        with self.vision_lock:
+            for img in images:
+                key = hashlib.sha1(img.tobytes()).hexdigest() + str(img.shape)
+                r = self.vision_cache.get(key)
+                if r is None:
+                    if self.vision is None:
+                        t = time.time()
+                        from nc_vision import Vision
+                        self.vision = Vision(self.vision_dir, int(self.cfg.get("vision_threads", 6)))
+                        log(f"image encoder loaded in {time.time() - t:.1f} s")
+                    t = time.time()
+                    r = self.vision.encode(img)
+                    log(f"picture {img.shape[2]}x{img.shape[1]}: {r.shape[0]} tokens in {time.time() - t:.1f} s")
+                    self.vision_cache[key] = r
+                    while len(self.vision_cache) > 16:
+                        self.vision_cache.pop(next(iter(self.vision_cache)))
+                rows.append(r)
+        f = tempfile.NamedTemporaryFile(prefix="nc-img-", suffix=".f32", delete=False)
+        np.concatenate(rows, 0).astype(np.float32).tofile(f)
+        f.close()
+        return f.name
 
     def run(self, req: dict, emit):
         """emit(kind, delta) for 'text' / 'reasoning'; returns (reply, done fields)."""
         enc = self.tok.encode_chat_completion(build_request(req, self.effort))
+        self.live["state"] = "reading" if enc.images else self.live["state"]
+        emb = self.picture_rows(enc.images)
         ids = list(enc.tokens)
         max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 8192)
         max_new = max(1, min(max_new, self.engine.ctx - len(ids) - 1))
@@ -283,9 +362,14 @@ class Service:
                 live["queued"] -= 1
                 live.update(state="reading", prompt_total=len(ids), tok_s=0.0)
                 t0 = time.time()
-                done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"])
+                done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"], emb)
         finally:
             live["state"] = "idle"
+            if emb:
+                try:
+                    os.remove(emb)
+                except OSError:
+                    pass
         kind, d = rep.finish()
         if d:
             emit(kind, d)
@@ -357,7 +441,7 @@ def make_handler(svc: Service):
                 return
             if path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.engine.ctx, "model": svc.model, "family": "nemochonk",
-                                 "images": False, "api_key": False, "image_generation": False, "loaded": True,
+                                 "images": svc.vision_ok, "api_key": False, "image_generation": False, "loaded": True,
                                  "service": "strata"})
             elif path == "/metrics":
                 self._json(200, {"live": dict(svc.live, model=svc.model), "hardware": {}, "hardware_static": {},
