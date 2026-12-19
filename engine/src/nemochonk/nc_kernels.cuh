@@ -1124,12 +1124,13 @@ __device__ __forceinline__ void exp_rows(const uint8_t* codes, const uint8_t* sc
 /// Long windows: the groups of up to kGrp entries per VRAM slot, computed once per layer (one block of 1024 threads):
 /// grp_n[e] = the group's size if e leads it, else 0; grp_e[e][j] its entries.  The exp kernels then skip the scan.
 template <int GS>
-__global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slot, int ne, int* __restrict__ grp_n, int* __restrict__ grp_e) {
+__global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slot, int ne, int* __restrict__ grp_n, int* __restrict__ grp_e,
+                                                 int* __restrict__ ord, int* __restrict__ rk) {
     // version 2: rank of each entry among the entries of its slot (shared atomics), offsets by a prefix sum over the
     // slots, then groups of GS consecutive ranks; the first of each group leads it.  (Version 1 compared every pair.)
     constexpr int kS = 2048;   // slot ids (the pool has fewer slots; a larger id stays alone)
     __shared__ int cnt[kS], off[kS];
-    __shared__ int ord[kEnt], rk[kEnt], part[1024];
+    __shared__ int part[1024];   // ord and rk (kEnt each) live in global memory: kMaxT 512 left no room here
     const int tid = threadIdx.x;
     for (int i = tid; i < kS; i += 1024) cnt[i] = 0;
     __syncthreads();
@@ -1431,6 +1432,80 @@ __global__ void k_moe_fin(const float* __restrict__ acc, const HostIn* I, const 
     a = rsqrtf(a / kLat + kEps);
 #pragma unroll
     for (int j = 0; j < 3; ++j) z[t * kLat + j * 256 + id] = v[j] * a * n[j * 256 + id];
+}
+/// NC_FINUP: k_moe_fin and the latent up product in one kernel (decode, T <= 2): every block waits for the host's
+/// share, builds the normed latent rows in shared memory, then takes its rows of the product (as k_gemv2).
+__device__ unsigned int g_finup_flag[32];   // k_finup: block 0 has written z of MoE layer mi for step C->seq
+template <int B, int T, int KS>
+__global__ void __launch_bounds__(kGvThreads) k_finup(const uint32_t* __restrict__ W, const float* __restrict__ acc, const HostIn* I, const Ctl* C,
+                                                      const float* __restrict__ ln, float* __restrict__ z, float* __restrict__ y, int ldy, int rows, int nsb, int mi) {
+    extern __shared__ float4 sx[];
+    float* xs = (float*) sx;
+    __shared__ float sm[8];
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const uint32_t seq = C->seq;
+    if (blockIdx.x == 0) {
+        // block 0 alone waits for the host and reads its share over PCIe, then writes the normed rows to z
+        if (tid == 0) {
+            unsigned long long g0, g1;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g0));
+            tl_mark(1);
+            while (*(volatile const uint32_t*) &I->seq != seq) {}
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g1));
+            tl_mark(2); HostIn* w = (HostIn*) I; w->t_fin0 = g0; w->t_fin1 = g1;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v[3], a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 3; ++j) { v[j] = acc[t * kLat + j * 256 + tid] + *(volatile const float*) &I->y[t][j * 256 + tid]; a += v[j] * v[j]; }
+            a = warp_sum(a);
+            if (lane == 0) sm[wp] = a;
+            __syncthreads();
+            a = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) a += sm[k];
+            a = rsqrtf(a / kLat + kEps);
+#pragma unroll
+            for (int j = 0; j < 3; ++j) { const float o = v[j] * a * ln[j * 256 + tid]; xs[t * kLat + j * 256 + tid] = o; z[t * kLat + j * 256 + tid] = o; }
+            __syncthreads();
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) atomicExch(&g_finup_flag[mi], seq);
+    } else {
+        if (tid == 0) while (*(volatile unsigned int*) &g_finup_flag[mi] != seq) {}
+        __syncthreads();
+        for (int i = tid; i < T * kLat; i += kGvThreads) xs[i] = *(volatile const float*) &z[i];
+        __syncthreads();
+    }
+    const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS, n = nsb * 64;
+    const int sb0 = nsb * k / KS, sb1 = nsb * (k + 1) / KS;
+    const bool ok = g * 32 < rows;
+    float a[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) a[t] = 0.f;
+    if (ok) {
+        const uint32_t* w = W + ((size_t) g * nsb + sb0) * sb_words(B) * 32 + lane;
+        gemv_rows<B, T>(w, (const float*) xs + 64 * sb0, n, sb1 - sb0, a);
+    }
+    if (KS > 1) {
+        float* red = xs;
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) red[(wp * T + t) * 32 + lane] = a[t];
+        __syncthreads();
+        if (k != 0) return;
+#pragma unroll
+        for (int j = 1; j < KS; ++j)
+#pragma unroll
+            for (int t = 0; t < T; ++t) a[t] += red[((wp + j) * T + t) * 32 + lane];
+    }
+    const int row = g * 32 + lane;
+    if (ok && row < rows)
+#pragma unroll
+        for (int t = 0; t < T; ++t) y[t * ldy + row] = a[t];
 }
 /// Sampling candidates: every token whose logit is at least the row's best + C->lthr, into page-locked host memory
 /// (at most kCand per row; the count may pass kCand, the host then keeps the first kCand).

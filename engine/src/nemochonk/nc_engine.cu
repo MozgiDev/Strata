@@ -129,6 +129,7 @@ struct Engine {
     int *ent_exp = nullptr, zc_n = 0;
     float skip_thr = 0.f; int skip_max = 0; bool skip_renorm = false; int64_t n_skip = 0;   // NC_SKIP
     std::vector<const uint8_t*> zt_host; const uint8_t** zt = nullptr;   // NC_ZC: experts per layer the card reads over PCIe
+    int *grp_ord = nullptr, *grp_rk = nullptr;
     int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
@@ -269,7 +270,7 @@ struct Engine {
         mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
         ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw); qlin = dev<float>(T * kQkvRow);
         cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); cand_cnt_d = dev<int>(kHeadRows); HCd = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
-        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
+        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         pf_n = std::min(kPred, env_int("NC_PF", 0));
@@ -542,7 +543,7 @@ struct Engine {
                     k_exp1m<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
                     k_exp2m<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
                 } else {
-                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
                     k_exp1m<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
                     k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
@@ -551,11 +552,11 @@ struct Engine {
                     k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts);
                     k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
                 } else if (env_int("NC_GRP", 16) >= 16) {   // long windows: up to 16 tokens per expert read
-                    k_groups<16><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_groups<16><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
                     k_exp1q<16><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
                     k_exp2q<16><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 } else {
-                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e);
+                    k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
                     k_exp1q<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
                     k_exp2q<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
@@ -570,9 +571,19 @@ struct Engine {
         // the card would wait for the host here anyway
         if (pred && l.mi + 1 < 28 && !env_int("NC_PRED_EARLY", 0)) enqueue_pred(l, T);
         P(15);
-        k_moe_fin<<<T, 256, 0, st>>>(acc, HI + l.mi, C, l.lnorm, z);
-        P(16);
-        gv(l.up, 0, z, kLat, up2, kDim, T);
+        static const bool finup = env_int("NC_FINUP", 0) != 0;   // measured: within noise (the flag relay costs what the launch saved)
+        if (finup && T <= 2 && l.up.B == 8 && l.up.c == kLat) {
+            // the wait, the norm and the latent up product in one kernel (one launch less on the critical path)
+            const int groups = (l.up.r + 31) / 32, blocks = groups;   // 8 warps share one row group (KS = 8)
+            const size_t sh = std::max((size_t) T * kLat * 4, (size_t) 8 * T * 32 * 4);
+            if (T == 1) k_finup<8, 1, 8><<<blocks, kGvThreads, sh, st>>>(l.up.w, acc, HI + l.mi, C, l.lnorm, z, up2, kDim, l.up.r, kLat / 64, l.mi);
+            else k_finup<8, 2, 8><<<blocks, kGvThreads, sh, st>>>(l.up.w, acc, HI + l.mi, C, l.lnorm, z, up2, kDim, l.up.r, kLat / 64, l.mi);
+            P(16);
+        } else {
+            k_moe_fin<<<T, 256, 0, st>>>(acc, HI + l.mi, C, l.lnorm, z);
+            P(16);
+            gv(l.up, 0, z, kLat, up2, kDim, T);
+        }
     }
     void enqueue_trunk(int T) {
         for (int s = 0; s <= 40; ++s) enqueue_seg(s, T);
@@ -964,7 +975,7 @@ struct Engine {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 256); bool srv = false;
+    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 512); bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
