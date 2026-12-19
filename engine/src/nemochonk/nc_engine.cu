@@ -493,7 +493,9 @@ struct Engine {
                 const int n = std::min(kHeadRows, T - t0);
                 if (lng) {
                     static const bool it16 = env_int("NC_IDX16", 1) != 0 || kv8;   // the old kernel reads 16-bit keys only
-                    if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
+                    static const bool idxq = env_int("NC_IDXQ", 1) != 0;
+                    if (it16 && n > 4 && kv8 && idxq) k_iscore16q<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
+                    else if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
                     else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
                     else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
                     else if (it16 && n <= 4) k_iscore4<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
@@ -553,8 +555,11 @@ struct Engine {
                     k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts);
                 } else if (env_int("NC_GRP", 16) >= 16) {   // long windows: up to 16 tokens per expert read
                     k_groups<16><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
-                    k_exp1q<16><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
-                    k_exp2q<16><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                    static const bool r2 = env_int("NC_EXPR2", 1) != 0;
+                    if (r2) k_exp1q2<16><<<T * kTopK * 8, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
+                    else k_exp1q<16><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);
+                    if (r2) k_exp2q2<16><<<T * kTopK * 2 * kE2Parts, 192, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
+                    else k_exp2q<16><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 } else {
                     k_groups<8><<<1, 1024, 0, st>>>(ent_slot, T * kTopK, grp_n, grp_e, grp_ord, grp_rk);
                     k_exp1q<8><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, att, zt, l.mi * kExperts, grp_n, grp_e);

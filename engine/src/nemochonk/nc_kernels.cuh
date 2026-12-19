@@ -584,6 +584,78 @@ __global__ void __launch_bounds__(256) k_iscore16(const float* __restrict__ iq, 
         }
     }
 }
+/// k_iscore16 in integers (NC_IDXQ, 8-bit keys only): each row's 4 query heads quantized to int8 (one scale per head),
+/// the keys' int8 codes as stored, dp4a over the 128 dims; score = sum_h w_h relu(dot) sq_h sk.  Tiles of 128 keys,
+/// thread = (8 keys, 1 row) as in k_iscore16.
+__global__ void __launch_bounds__(256) k_iscore16q(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
+                                                   const Ctl* C, float* __restrict__ sc, int ctx, int t0, int n) {
+    const int p0 = C->pos + t0, nkmax = p0 + n;
+    if (nkmax <= kTopAtt) return;
+    __shared__ int4 qs4[16 * 32];          // [row][dim word 0..31]: the 4 heads' words (int4 = heads 0..3)
+    __shared__ __align__(16) int ks[32 * kItKeys];   // [dim word][key]
+    __shared__ float kd[kItKeys], w[16][4];
+    const int id = threadIdx.x, row = id >> 4, kg = id & 15;
+    // queries: thread = (row, head) for id < 64, 128 dims each -> 32 words and a scale
+    if (id < 64) {
+        const int r = id >> 2, h = id & 3;
+        const float* q = iq + (size_t) r * 512 + h * 128;
+        float m = 0.f;
+        if (r < n) for (int d = 0; d < 128; ++d) m = fmaxf(m, fabsf(q[d]));
+        const float inv = m > 0.f ? 127.f / m : 0.f;
+        int* dst = (int*) qs4;
+        for (int c = 0; c < 32; ++c) {
+            int v = 0;
+            if (r < n)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v |= (__float2int_rn(q[c * 4 + j] * inv) & 0xff) << (8 * j);
+            dst[(r * 32 + c) * 4 + h] = v;
+        }
+        w[r][h] = r < n ? mq[(size_t) r * ldr + 4736 + h] * 0.044194173824159216f * (m / 127.f) : 0.f;   // the head weight times its scale
+    }
+    const int nkr = p0 + row + 1;
+    for (int tile = blockIdx.x; tile * kItKeys < nkmax; tile += gridDim.x) {
+        const int k0 = tile * kItKeys;
+        __syncthreads();
+        // keys: 128 keys x 32 words, key-fastest stores; one scale per key
+        for (int i = id; i < kItKeys * 8; i += 256) {
+            const int kk = i & (kItKeys - 1), c4 = i / kItKeys, key = k0 + kk;   // c4: 4 words (16 dims)
+            int4 v = make_int4(0, 0, 0, 0);
+            if (key < nkmax) v = __ldg((const int4*) ((const int8_t*) IK + (long long) key * c_kvs) + c4);
+            ks[(c4 * 4 + 0) * kItKeys + kk] = v.x; ks[(c4 * 4 + 1) * kItKeys + kk] = v.y;
+            ks[(c4 * 4 + 2) * kItKeys + kk] = v.z; ks[(c4 * 4 + 3) * kItKeys + kk] = v.w;
+            if (c4 == 0) kd[kk] = key < nkmax ? __ldg((const float*) ((const int8_t*) IK + (long long) key * c_kvs + kIsOff)) : 0.f;
+        }
+        __syncthreads();
+        int a[8][4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[j][0] = a[j][1] = a[j][2] = a[j][3] = 0;
+#pragma unroll 4
+        for (int c = 0; c < 32; ++c) {
+            const int4 qv = qs4[row * 32 + c];
+            const int4 k0v = *(const int4*) (ks + c * kItKeys + kg * 8), k1v = *(const int4*) (ks + c * kItKeys + kg * 8 + 4);
+            const int kv[8] = {k0v.x, k0v.y, k0v.z, k0v.w, k1v.x, k1v.y, k1v.z, k1v.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                a[j][0] = __dp4a(kv[j], qv.x, a[j][0]); a[j][1] = __dp4a(kv[j], qv.y, a[j][1]);
+                a[j][2] = __dp4a(kv[j], qv.z, a[j][2]); a[j][3] = __dp4a(kv[j], qv.w, a[j][3]);
+            }
+        }
+        if (row < n) {
+            float* o = sc + (size_t) row * ctx;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int key = k0 + kg * 8 + j;
+                if (key < nkr) {
+                    const float d = kd[kg * 8 + j];
+                    float s = 0.f;
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) s = fmaf(w[row][h], (float) max(a[j][h], 0), s);
+                    o[key] = s * d;
+                }
+            }
+        }
+    }
+}
 /// The kTopAtt best keys of each row, exactly: a radix select over the order-preserving bits (12 + 12 + 8), then one
 /// pass that takes everything above the threshold and as many ties as are needed.  One block of 1024 threads per row.
 __device__ __forceinline__ uint32_t ord_key(float f) { const uint32_t u = __float_as_uint(f); return u & 0x80000000u ? ~u : u | 0x80000000u; }
@@ -1333,6 +1405,83 @@ __global__ void __launch_bounds__(256) k_exp2q(const uint8_t* __restrict__ pool,
     // the blocks of this part: xq / xd start at the part's first block
     exp_rowsQn(p, p + kW1Codes, 128, row, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y);
     for (int j = 0; j < n; ++j) atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + row, y[j] * ent_w[ents[j]]);
+}
+/// k_exp1q with two rows per thread (NC_EXPR2, long windows): each input word read from shared memory serves both rows.
+template <int N>
+__device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* sc, int CB, int r0, int r1, int b0, int b1, const int* xq, int ldq,
+                                           const float* xd, int ldd, float (&y0)[kGrpMax], float (&y1)[kGrpMax]) {
+    const uint32_t* c0 = (const uint32_t*) (codes + (size_t) (r0 >> 4) * CB * 256) + (r0 & 15) + b0 * 64;
+    const uint32_t* c1 = (const uint32_t*) (codes + (size_t) (r1 >> 4) * CB * 256) + (r1 & 15) + b0 * 64;
+    const uint8_t* s0 = sc + (size_t) (r0 >> 4) * CB * 16 + (r0 & 15) + b0 * 16;
+    const uint8_t* s1 = sc + (size_t) (r1 >> 4) * CB * 16 + (r1 & 15) + b0 * 16;
+#pragma unroll
+    for (int j = 0; j < kGrpMax; ++j) y0[j] = y1[j] = 0.f;
+    for (int b = b0; b < b1; ++b, c0 += 64, c1 += 64, s0 += 16, s1 += 16) {
+        int a0[N], a1[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) a0[j] = a1[j] = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v0 = mx4_int8(c0[16 * k]), v1 = mx4_int8(c1[16 * k]);
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                const int2 xx = *(const int2*) (xq + j * ldq + b * 8 + 2 * k);
+                a0[j] = __dp4a(v0.x, xx.x, __dp4a(v0.y, xx.y, a0[j]));
+                a1[j] = __dp4a(v1.x, xx.x, __dp4a(v1.y, xx.y, a1[j]));
+            }
+        }
+        const float sv0 = __uint_as_float((uint32_t) *s0 << 23) * 0.5f, sv1 = __uint_as_float((uint32_t) *s1 << 23) * 0.5f;
+#pragma unroll
+        for (int j = 0; j < N; ++j) { const float d = xd[j * ldd + b]; y0[j] = fmaf((float) a0[j], sv0 * d, y0[j]); y1[j] = fmaf((float) a1[j], sv1 * d, y1[j]); }
+    }
+}
+__device__ __forceinline__ void exp_rowsQ2n(const uint8_t* codes, const uint8_t* sc, int CB, int r0, int r1, int b0, int b1, const int* xq, int ldq,
+                                            const float* xd, int ldd, int n, float (&y0)[kGrpMax], float (&y1)[kGrpMax]) {
+    if (n <= 4) exp_rowsQ2<4>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else if (n <= 8) exp_rowsQ2<8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+    else exp_rowsQ2<16>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
+}
+template <int G>
+__global__ void __launch_bounds__(256) k_exp1q2(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt, float* __restrict__ h,
+                                                const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr) {
+    const int e = blockIdx.x / 8, ne = gridDim.x / 8;
+    int ents[kGrpMax];
+    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
+    if (!n) return;
+    __shared__ int xq[G * kLat / 4 + 2 * kLat / 4];   // + room: the N-rounded loops read up to 16 inputs
+    __shared__ float xd[G * kLat / 32 + 2 * kLat / 32];
+    for (int j = 0; j < n; ++j)
+        if (threadIdx.x < kLat / 4) quant_x8(rt + (size_t) (ents[j] / kTopK) * 1280 + 512, kLat, xq + j * (kLat / 4), xd + j * (kLat / 32), kLat / 4);
+    __syncthreads();
+    const int r0 = (blockIdx.x % 8) * 512 + threadIdx.x, r1 = r0 + 256;
+    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]);
+    float y0[kGrpMax], y1[kGrpMax];
+    exp_rowsQ2n(p, p + kW1Codes, 24, r0, r1, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y0, y1);
+    for (int j = 0; j < n; ++j) { h[(size_t) ents[j] * kHid + r0] = crelu2(y0[j]); h[(size_t) ents[j] * kHid + r1] = crelu2(y1[j]); }
+}
+template <int G>
+__global__ void __launch_bounds__(192) k_exp2q2(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ ent_w,
+                                                const float* __restrict__ h, float* __restrict__ acc, const uint8_t* const* zt = nullptr, int lb = 0,
+                                                const int* grp_n = nullptr, const int* grp_e = nullptr) {
+    // as k_exp2q, 192 threads with two rows each: 384 rows per block, two blocks per part
+    const int per = 2 * kE2Parts, e = blockIdx.x / per, z = blockIdx.x % per, ne = gridDim.x / per;
+    int ents[kGrpMax];
+    const int n = exp_group<G>(ent_slot, e, ne, ents, grp_n, grp_e);
+    if (!n) return;
+    constexpr int m = kHid / kE2Parts, nb = m / 32;
+    __shared__ int xq[G * m / 4];
+    __shared__ float xd[G * nb];
+    const int part = z / 2, r0 = (z % 2) * 384 + threadIdx.x, r1 = r0 + 192;
+    for (int j = 0; j < n; ++j) quant_x8(h + (size_t) ents[j] * kHid + part * m, m, xq + j * (m / 4), xd + j * nb, 192);
+    __syncthreads();
+    const uint8_t* p = rec_of(pool, zt, lb, ent_slot[e]) + kRec / 2;
+    float y0[kGrpMax], y1[kGrpMax];
+    exp_rowsQ2n(p, p + kW1Codes, 128, r0, r1, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y0, y1);
+    for (int j = 0; j < n; ++j) {
+        const float wt = ent_w[ents[j]];
+        atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + r0, y0[j] * wt);
+        atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + r1, y1[j] * wt);
+    }
 }
 /// Version 2 of the expert kernels: one warp per group of 16 rows, each lane reads 16 bytes of codes per step.
 /// Lane q holds rows r0..r0+3 (r0 = 4 (q & 3)), columns kk*8..kk*8+7 (kk = (q >> 2) & 3) of column block 2 it + (q >> 4).
