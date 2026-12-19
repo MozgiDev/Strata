@@ -468,7 +468,12 @@ struct Engine {
             P(2);
             k_conv<<<T * kHeads, 128, 0, st>>>(l.raw, rawlin, l.conv, l.alog, l.dtb, C, qlin);
             P(3);
-            k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, qlin, rawlin, l.onorm, C, T, att);
+            static const int sc2e = env_int("NC_SCAN2", 4);   // rows per warp of k_scan2 on windows of more than 4 rows (0: version 1)
+            const int sc2 = T > 4 ? sc2e : 0;
+            if (sc2 == 4) { k_scan2<4><<<kHeads * (kVd / 4), 32, 0, st>>>(l.S, l.qkv, qlin, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
+            else if (sc2 == 2) { k_scan2<2><<<kHeads * (kVd / 2), 32, 0, st>>>(l.S, l.qkv, qlin, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
+            else if (sc2 == 8) { k_scan2<8><<<kHeads * (kVd / 8), 32, 0, st>>>(l.S, l.qkv, qlin, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
+            else k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, qlin, rawlin, l.onorm, C, T, att);
             P(1);
             const int r0 = std::max(0, T - 16);   // the rings keep the window's last 16 rows
             k_ring2<<<(T - r0) * 36, 256, 0, st>>>(rawlin, qlin, C, r0, l.raw, l.qkv);

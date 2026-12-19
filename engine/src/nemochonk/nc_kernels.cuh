@@ -280,6 +280,75 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
     }
 }
 
+/// Version 2 (NC_SCAN2): each row of a head's state follows its own delta rule, so one warp takes RPW rows and the
+/// head's 64 rows run in 64 / RPW independent blocks (no barrier per token).  y gets the gated output before its norm;
+/// k_scan_norm applies the RMS norm over the head's 64 values.
+template <int RPW>
+__global__ void __launch_bounds__(32) k_scan2(float* __restrict__ St, const float* __restrict__ qkv, const float* __restrict__ qlin,
+                                              const float* __restrict__ lin, const Ctl* C, int T, float* __restrict__ y) {
+    constexpr int NW = kVd / RPW;
+    const int spos = C->spos, pos = C->pos;
+    const int h = blockIdx.x / NW, r0 = (blockIdx.x % NW) * RPW, l = threadIdx.x;
+    float* Sh = St + (size_t) h * kVd * kKd;
+    float S[RPW][4], k[4], p[RPW];
+#pragma unroll
+    for (int a = 0; a < RPW; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) S[a][b] = Sh[(r0 + a) * kKd + l + 32 * b];
+    const int end = pos + T;
+    for (int q = spos; q < end; ++q) {
+        const float* e = (q >= pos ? qlin + (size_t) (q - pos) * kQkvRow : qkv + (size_t) (q & (kRing - 1)) * kQkvRow) + h * kQkv;
+        const float dec = e[704];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float be = e[705 + j];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) k[b] = e[128 + j * 128 + l + 32 * b];
+            if (j == 0)
+#pragma unroll
+                for (int a = 0; a < RPW; ++a)
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) S[a][b] *= dec;
+#pragma unroll
+            for (int a = 0; a < RPW; ++a) p[a] = warp_sum(S[a][0] * k[0] + S[a][1] * k[1] + S[a][2] * k[2] + S[a][3] * k[3]);
+#pragma unroll
+            for (int a = 0; a < RPW; ++a) {
+                const float d = (e[512 + j * 64 + r0 + a] - p[a]) * be;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) S[a][b] = fmaf(d, k[b], S[a][b]);
+            }
+        }
+        if (q == pos - 1 || (q == end - 1 && C->commit))
+#pragma unroll
+            for (int a = 0; a < RPW; ++a)
+#pragma unroll
+                for (int b = 0; b < 4; ++b) Sh[(r0 + a) * kKd + l + 32 * b] = S[a][b];
+        if (q < pos) continue;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) k[b] = e[l + 32 * b];
+#pragma unroll
+        for (int a = 0; a < RPW; ++a) p[a] = warp_sum(S[a][0] * k[0] + S[a][1] * k[1] + S[a][2] * k[2] + S[a][3] * k[3]);
+        if (l < RPW) {
+            float pv = p[0];
+#pragma unroll
+            for (int a = 1; a < RPW; ++a) if (l == a) pv = p[a];
+            const float g = lin[(size_t) (q - pos) * kRaw + kRawGate + h * kVd + r0 + l];
+            y[(size_t) (q - pos) * 1536 + h * kVd + r0 + l] = pv * 0.08838834764831845f * silu(g);
+        }
+    }
+}
+/// The RMS norm of each head's 64 outputs (k_scan2), in place.  One block of 64 threads per token and head.
+__global__ void k_scan_norm(float* __restrict__ y, const float* __restrict__ onorm) {
+    const int t = blockIdx.x / kHeads, h = blockIdx.x % kHeads, id = threadIdx.x;
+    float* o = y + (size_t) t * 1536 + h * kVd;
+    const float v = o[id];
+    __shared__ float m[2];
+    const float s = warp_sum(v * v);
+    if ((id & 31) == 0) m[id >> 5] = s;
+    __syncthreads();
+    o[id] = v * rsqrtf((m[0] + m[1]) / kVd + kEps) * onorm[h * kVd + id];
+}
+
 // ---- multi-query attention without positions ---------------------------------------------------------------------
 /// The keys of every MQA layer share one array, position-major: K (256 halves), V (256) and IK (128) of a layer are
 /// 640 halves at the layer's offset, and position p is c_kvs halves after position p - 1 (negative when the array grows
