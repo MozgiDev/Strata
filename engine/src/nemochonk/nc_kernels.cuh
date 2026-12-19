@@ -999,6 +999,11 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
     __syncthreads();
     for (int i = id; i < 16 * 256; i += 256) o[(i >> 8) * 258 + 2 + (i & 255)] = red[i];
 }
+/// Zeroes one layer's keys (K, V, IK and their scales: `bytes` per position) at positions C->pos .. C->pos + T - 1.
+__global__ void k_kvzero(__half* __restrict__ K, const Ctl* C, int bytes) {
+    int8_t* p = (int8_t*) K + (long long) (C->pos + blockIdx.x) * c_kvs * (c_kv8 ? 1 : 2);
+    for (int i = threadIdx.x; i < bytes / 4; i += blockDim.x) ((int*) p)[i] = 0;
+}
 /// Joins the chunks: o[16 * 256].  One block per head, 256 threads.
 __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os, int t0 = 0, int per = kAttChunk) {
     const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;

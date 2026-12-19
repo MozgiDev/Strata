@@ -964,6 +964,13 @@ struct Engine {
     }
     /// The MTP block over the T rows of the last trunk step: tok_next[t] is the token after row t.  Same pos as that step.
     double t_trunk = 0, t_mtp = 0;
+    /// NC_MTP_TAIL: the MTP block's keys of a prompt window it skips, zeroed (its attention then finds nothing there).
+    void mtp_skip(int T) {
+        hC->pos = pos;
+        k_ctl<<<1, 32, 0, st>>>(hC, C);
+        k_kvzero<<<T, 128, 0, st>>>(L[40].K, C, kv8 ? kKv8Row : 1280);
+        CK(cudaStreamSynchronize(st));
+    }
     void mtp_step(const int* tok_next, int T) {
         const auto m0 = Clock::now();
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->commit = 0;
@@ -1021,7 +1028,9 @@ int main(int argc, char** argv) {
         E.commit = false;
         if (df) { CK(cudaMemcpy(E.hlogits, E.logits, (size_t) T * 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, (size_t) T * 262144, df); }
         nx = E.best_of(T - 1);
-        if (mf || env_int("NC_MTP", 0)) {
+        static const int mtail = env_int("NC_MTP_TAIL", 4096);
+        if (!mf && env_int("NC_MTP", 0) && mtail > 0 && i + (size_t) T + (size_t) mtail < tok.size()) E.mtp_skip(T);
+        else if (mf || env_int("NC_MTP", 0)) {
             // as nc_serve: the MTP block over the prompt (its attention needs those keys), the last row's next token from the trunk
             int nt[kMaxT];
             for (int t = 0; t < T; ++t) nt[t] = i + (size_t) t + 1 < tok.size() ? tok[i + (size_t) t + 1] : nx;

@@ -189,7 +189,9 @@ int serve(Engine& E, int win) {
             E.step(ids.data() + i, T);
             E.commit = false;
             if (last) nx = pick(E, T - 1, sp, rng);
-            if (use_mtp) {
+            static const int mtail = env_int("NC_MTP_TAIL", 4096);   // the MTP block over the prompt's last tokens only
+            if (use_mtp && mtail > 0 && i + (size_t) T + (size_t) mtail < ids.size()) E.mtp_skip(T);
+            else if (use_mtp) {
                 // the MTP block over the prompt too: its attention needs those keys
                 int nt[kMaxT];
                 for (int t = 0; t < T; ++t) nt[t] = i + (size_t) t + 1 < ids.size() ? ids[i + (size_t) t + 1] : nx;
