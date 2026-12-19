@@ -54,6 +54,7 @@ def _rms(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 class Vision:
     def __init__(self, hf_dir: str, threads: int = 6):
         torch.set_num_threads(threads)
+        X
         p = json.load(open(os.path.join(hf_dir, "params.json")))["vision_encoder"]
         self.hidden, self.heads, self.layers = p["hidden_size"], p["num_attention_heads"], p["num_hidden_layers"]
         self.patch, self.merge, self.theta = p["patch_size"], p["spatial_merge_size"], p["rope_theta"]
@@ -108,7 +109,15 @@ class Vision:
             q = rope(q.reshape(n, self.heads, self.hd)).transpose(0, 1)[None]
             k = rope(k.reshape(n, self.heads, self.hd)).transpose(0, 1)[None]
             v = v.reshape(n, self.heads, self.hd).transpose(0, 1)[None]
-            a = F.scaled_dot_product_attention(q, k, v)[0].transpose(0, 1).reshape(n, self.hidden).to(torch.bfloat16)
+            if self.manual:
+                # per head: scores and weighted sums as bfloat16 products (~2 TFLOPS), the softmax in float32
+                qb, kb, vb = (q[0] * self.hd ** -0.5).to(torch.bfloat16), k[0].to(torch.bfloat16), v[0].to(torch.bfloat16)
+                a = torch.empty(self.heads, n, self.hd, dtype=torch.bfloat16)
+                for h in range(self.heads):
+                    a[h] = torch.softmax((qb[h] @ kb[h].t()).float(), -1).to(torch.bfloat16) @ vb[h]
+                a = a.transpose(0, 1).reshape(n, self.hidden)
+            else:
+                a = F.scaled_dot_product_attention(q, k, v)[0].transpose(0, 1).reshape(n, self.hidden).to(torch.bfloat16)
             x = x + (a @ b["wo"].t()).float()
             hb = _rms(x, b["fn"]).to(torch.bfloat16)
             g, u = (hb @ b["w13"].t()).split(b["w2"].shape[1], -1)
