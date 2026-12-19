@@ -441,6 +441,112 @@ __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, c
         }
     }
 }
+/// k_gemm8 with a whole superblock (64 columns) per step (NC_GEMM8_K64): half the barriers and tile set-ups.
+template <int B, int ACT, int RB>
+__global__ void __launch_bounds__(256) k_gemm8w(const uint32_t* __restrict__ W, float* __restrict__ y, int ldy, int rows, int nsb, int T,
+                                                 const int8_t* __restrict__ xq, const float* __restrict__ xd) {
+    constexpr int BR = RB * 32, RT = BR / 16, WL = BR + 4, XL = 132, NV = BR / 8;
+    __shared__ int4 ws4[16 * WL / 4];   // [word 0..15][row]
+    __shared__ int4 xs4[16 * XL / 4];   // [word][token]
+    __shared__ __align__(16) float sw[2][BR];
+    __shared__ __align__(16) float dx[2][128];
+    int* ws = (int*) ws4;
+    int* xs = (int*) xs4;
+    const int tid = threadIdx.x, tr = tid & 15, tt = tid >> 4;
+    const int groups = (rows + 31) / 32, g0 = blockIdx.x * RB, cols = nsb * 64;
+    float acc[RT][8];
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    const int dr = tid % BR, dp = tid / BR, dg = g0 + (dr >> 5), dl = dr & 31;
+    const bool dok = dg < groups;
+    const uint32_t* wg = W + (size_t) (dok ? dg : 0) * nsb * sb_words(B) * 32 + dl;
+    for (int sb = 0; sb < nsb; ++sb) {
+        __syncthreads();
+        {   // x: token tid / 2, 32 bytes (8 words) each of the 64 columns' 2 halves
+            const int t = tid >> 1, hw = tid & 1;   // hw: which half (32 columns)
+            int4 a = make_int4(0, 0, 0, 0), b = make_int4(0, 0, 0, 0);
+            if (t < T) { const int4* p = (const int4*) (xq + (size_t) t * cols + sb * 64 + hw * 32); a = p[0]; b = p[1]; }
+            int* d = xs + hw * 8 * XL + t;
+            d[0 * XL] = a.x; d[1 * XL] = a.y; d[2 * XL] = a.z; d[3 * XL] = a.w; d[4 * XL] = b.x; d[5 * XL] = b.y; d[6 * XL] = b.z; d[7 * XL] = b.w;
+            dx[hw][t] = t < T ? xd[(size_t) t * (cols / 32) + sb * 2 + hw] : 0.f;
+        }
+        {   // w: row dr, both halves, columns dp * NV .. + NV - 1 of each
+            const uint32_t* w = wg + (size_t) sb * sb_words(B) * 32;
+            const uint32_t s2 = dok ? w[0] : 0u;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                int wv[NV / 4];
+                if (!dok) {
+#pragma unroll
+                    for (int j = 0; j < NV / 4; ++j) wv[j] = 0;
+                } else {
+                    uint32_t q[B + 1];
+#pragma unroll
+                    for (int i = 0; i < B; ++i) q[i] = w[32 * (1 + h * B + i)];
+                    q[B] = 0;
+#pragma unroll
+                    for (int j = 0; j < NV / 4; ++j) {
+                        const int c = dp * NV + 4 * j;
+                        wv[j] = (nc_ival<B>(q, c) & 0xff) | ((nc_ival<B>(q, c + 1) & 0xff) << 8) | ((nc_ival<B>(q, c + 2) & 0xff) << 16) | ((nc_ival<B>(q, c + 3) & 0xff) << 24);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NV / 4; ++j) ws[(h * 8 + dp * NV / 4 + j) * WL + dr] = wv[j];
+                if (dp == 0) sw[h][dr] = dok ? __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff))) * (1.f / kScaleMul) : 0.f;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int is[RT][8];
+#pragma unroll
+            for (int i = 0; i < RT; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) is[i][j] = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int av[RT];
+#pragma unroll
+                for (int i = 0; i < RT; i += 4) {
+                    const int4 a = *(const int4*) (ws + (h * 8 + k) * WL + i * 16 + tr * 4);
+                    av[i] = a.x; av[i + 1] = a.y; av[i + 2] = a.z; av[i + 3] = a.w;
+                }
+                const int4 b0 = *(const int4*) (xs + (h * 8 + k) * XL + tt * 8), b1 = *(const int4*) (xs + (h * 8 + k) * XL + tt * 8 + 4);
+                const int bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+                for (int i = 0; i < RT; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) is[i][j] = __dp4a(av[i], bv[j], is[i][j]);
+            }
+            float sv[RT], dv[8];
+#pragma unroll
+            for (int i = 0; i < RT; i += 4) {
+                const float4 a = *(const float4*) (&sw[h][0] + i * 16 + tr * 4);
+                sv[i] = a.x; sv[i + 1] = a.y; sv[i + 2] = a.z; sv[i + 3] = a.w;
+            }
+            {
+                const float4 a = *(const float4*) (&dx[h][0] + tt * 8), b = *(const float4*) (&dx[h][0] + tt * 8 + 4);
+                dv[0] = a.x; dv[1] = a.y; dv[2] = a.z; dv[3] = a.w; dv[4] = b.x; dv[5] = b.y; dv[6] = b.z; dv[7] = b.w;
+            }
+#pragma unroll
+            for (int i = 0; i < RT; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf((float) is[i][j], sv[i] * dv[j], acc[i][j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RT; ++i) {
+        const int row = g0 * 32 + (i & ~3) * 16 + tr * 4 + (i & 3);
+        if (row >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int t = tt * 8 + j;
+            if (t < T) y[(size_t) t * ldy + row] = ACT == kActReluSq ? crelu2(acc[i][j]) : acc[i][j];
+        }
+    }
+}
 template <int B, int ACT>
 inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
@@ -459,6 +565,8 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
         if (pre && sc.q && (size_t) T * cols <= sc.cap) {
             const int nw = T * (cols / 32);
             k_qx<<<(nw + 7) / 8, 256, 0, st>>>(x, ldx, cols, sc.q, sc.d, T);
+            static const bool k64 = getenv("NC_GEMM8_K64") ? atoi(getenv("NC_GEMM8_K64")) != 0 : false;   // measured slower (fewer blocks per SM)
+            if (k64 && r == 2) { k_gemm8w<BB, ACT, 2><<<g, 256, 0, st>>>(W, y, ldy, rows, nsb, T, sc.q, sc.d); return; }
             if (r == 2) k_gemm8<BB, ACT, 2, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
             else k_gemm8<BB, ACT, 4, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
         } else {
