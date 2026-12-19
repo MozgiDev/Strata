@@ -282,7 +282,9 @@ struct Engine {
         }
         // the MTP draft's own head: the first NC_DRAFT_VOCAB tokens (tekken numbers them by rank), NC_B_DRAFT bits
         draft_v = env_int("NC_DRAFT_VOCAB", 65536);
-        draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); mtp_in = mat({"mtp_linear.weight"}, Ba);
+        // NC_DRAFT_SHARE (with NC_HEAD2): the draft head is the first draft_v rows of the card's approximate head
+        if (head2 && env_int("NC_DRAFT_SHARE", 1)) { draft_head = head; draft_head.r = std::min(draft_v, head.r); }
+        else draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); mtp_in = mat({"mtp_linear.weight"}, Ba);
         wr_init.r[0] = -1.f; next_reads(wr_init, 0);
         for (int b = 0; b < 40; ++b) {
             Layer& l = L[(size_t) b]; const std::string p = "b" + std::to_string(b) + ".";
