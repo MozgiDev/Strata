@@ -54,7 +54,8 @@ def _rms(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 class Vision:
     def __init__(self, hf_dir: str, threads: int = 6):
         torch.set_num_threads(threads)
-        X
+        # NC_VISION_ATT=manual: bfloat16 attention products, 18 % faster but 18 % off after 30 blocks (cosine 0.983): off
+        self.manual = os.environ.get("NC_VISION_ATT", "sdpa") == "manual"
         p = json.load(open(os.path.join(hf_dir, "params.json")))["vision_encoder"]
         self.hidden, self.heads, self.layers = p["hidden_size"], p["num_attention_heads"], p["num_hidden_layers"]
         self.patch, self.merge, self.theta = p["patch_size"], p["spatial_merge_size"], p["rope_theta"]
