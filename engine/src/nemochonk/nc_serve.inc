@@ -3,7 +3,8 @@
 // A line protocol on stdin / stdout, for a front end that builds the prompt (tools/nemochonk/nc_server.py):
 //   -> READY <ctx>
 //   <- GEN <max_new> [temperature=.. top_p=.. top_k=.. min_p=.. seed=..] <id,id,...>
-//   -> T <id>  per token, then  DONE <produced> <prompt tokens> <prompt ms> <writing ms> <stop|length>
+//   -> PP <read> <total> after each prompt window, T <id> per token, then
+//      DONE <produced> <prompt tokens> <prompt ms> <writing ms> <stop|length> <reused> <drafts> <accepted>
 //   <- STOP    (during a request: it ends after the current step)
 //   <- QUIT
 // One conversation is kept: a request that starts with the tokens already in the engine goes on from there, and one
@@ -119,7 +120,7 @@ int serve(Engine& E, int win) {
     Lines in;
     in.start();
     E.cpu->awake(false);
-    printf("READY %d\n", E.ctx);
+    printf("READY %d %d %d %.0f\n", E.ctx, E.slots, E.n_moe * kExperts, (double) E.slots * kRec / 1048576.0);   // context, expert slots in VRAM, experts, their MiB
     fflush(stdout);
     const bool use_mtp = env_int("NC_MTP", 1) != 0;
     std::vector<int> seq;       // the conversation: E.pos of its tokens are in the engine
@@ -220,6 +221,7 @@ int serve(Engine& E, int win) {
             E.nohead = false;
             E.pos += T;
             i += (size_t) T;
+            if (!last) { printf("PP %zu %zu\n", i, ids.size()); fflush(stdout); }
         }
         E.img_at = nullptr; E.img_at_n = 0; E.img_emb = nullptr;   // decoding writes no image token
         const double prompt_ms = ms_since(t0);
@@ -282,7 +284,7 @@ int serve(Engine& E, int win) {
                 }
             }
         E.cpu->awake(false);
-        printf("DONE %d %zu %.1f %.1f %s\n", produced, ids.size(), prompt_ms, ms_since(t1), fin);
+        printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", produced, ids.size(), prompt_ms, ms_since(t1), fin, keep, n_dr, n_ac);
         fflush(stdout);
         fprintf(stderr, "request: %zu prompt tokens (%d reused) in %.0f ms, %d written in %.0f ms (%.1f tok/s), %s; drafts %d accepted %d (%.0f %%)\n", ids.size(), keep, prompt_ms,
                 produced, ms_since(t1), produced / std::max(1e-3, ms_since(t1)) * 1e3, fin, n_dr, n_ac, 100.0 * n_ac / std::max(1, n_dr));

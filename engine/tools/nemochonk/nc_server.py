@@ -14,6 +14,7 @@ One request at a time (the engine holds one conversation).  Endpoints: /health, 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import subprocess
@@ -56,12 +57,16 @@ class Engine:
             if not line:
                 raise RuntimeError("the engine ended before READY (see its log)")
             if line.startswith("READY"):
-                self.ctx = int(line.split()[1])
+                f = line.split()
+                self.ctx = int(f[1])
+                # an engine from 19/12 on also says its expert slots in VRAM, the experts, and those slots' MiB
+                self.slots, self.experts, self.slot_mib = (int(f[2]), int(f[3]), float(f[4])) if len(f) >= 5 else (None, None, None)
                 break
         log("engine ready, context", self.ctx)
         self.lock = threading.Lock()
 
-    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop, emb: str | None = None) -> dict:
+    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop, emb: str | None = None,
+                 progress=None) -> dict:
         """Runs one request; on_token(id) per token.  Returns the DONE fields.
         If on_token raises (the client went away), the engine is told to STOP and its output is read up to DONE before
         the exception goes on: the next request must not receive this one's tokens."""
@@ -91,10 +96,18 @@ class Engine:
                     log("client gone: the engine stopped after", line.split()[1], "tokens")
                     raise err
                 f = line.split()
-                return {"produced": int(f[1]), "prompt": int(f[2]), "prompt_ms": float(f[3]), "gen_ms": float(f[4]), "finish": f[5]}
+                d = {"produced": int(f[1]), "prompt": int(f[2]), "prompt_ms": float(f[3]), "gen_ms": float(f[4]), "finish": f[5],
+                     "reused": None, "drafts": None, "accepted": None}
+                if len(f) >= 9:                     # an engine from 19/12 on: prompt tokens reused, MTP drafts, accepted
+                    d.update(reused=int(f[6]), drafts=int(f[7]), accepted=int(f[8]))
+                return d
+            elif line.startswith("PP "):
+                if progress is not None:
+                    f = line.split()
+                    progress(int(f[1]), int(f[2]))
             elif line.startswith("ERR"):
                 raise ValueError(line[4:])
-            # PP (prompt progress), INFO: ignored
+            # INFO: ignored
 
     def close(self):
         try:
@@ -278,8 +291,21 @@ class Service:
         self.engine = Engine(cfg)
         self.model = cfg.get("model_name", "nemochonk-nano")
         self.effort = cfg.get("reasoning_effort", "high")
-        self.live = {"state": "idle", "tok_s": 0.0, "queued": 0}
-        self.requests = []
+        self.live = {"state": "idle", "tok_s": None, "queued": 0}
+        # the Monitor tab's data (GET /metrics), as Strata's server gives it: the finished requests (newest last),
+        # the totals since the start, and the hardware sampler (terminal/serve/telemetry.py) with a minute of history
+        self.history = collections.deque(maxlen=500)
+        self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
+                       "prompt_ms": 0.0, "decode_ms": 0.0, "drafts_offered": 0, "drafts_accepted": 0}
+        self.telemetry = None
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "terminal"))
+            from serve.telemetry import Telemetry
+            self.telemetry = Telemetry(extra=lambda: {"tok_s": self.live.get("tok_s") if self.live["state"] == "generating" else None,
+                                                      "tok_s_mean": self.live.get("tok_s_mean") if self.live["state"] == "generating" else None,
+                                                      "prefill_tok_s_mean": self.live.get("prefill_tok_s_mean") if self.live["state"] == "reading" else None})
+        except Exception as e:
+            log("no hardware readings for the Monitor:", e)
         # pictures: the image encoder (nc_vision.py) from the official checkpoint next to the tokenizer, loaded at the
         # first picture (3.3 GB of RAM); its outputs are kept per picture for the next turns of a conversation
         self.vision_dir = cfg.get("vision_dir", os.path.dirname(cfg["tokenizer"]))
@@ -287,6 +313,28 @@ class Service:
         self.vision = None
         self.vision_lock = threading.Lock()
         self.vision_cache: dict[str, "object"] = {}
+
+    def metrics(self, all_requests: bool) -> dict:
+        """GET /metrics: what the Monitor tab shows, in the form Strata's own server gives it (terminal/serve/server.py)."""
+        now = time.time()
+        live = dict(self.live)
+        started, first = live.pop("started", None), live.pop("first_token", None)
+        busy = live["state"] in ("reading", "generating")
+        live.update(phase=live.get("phase") if busy else None, elapsed_s=round(now - started, 1) if busy and started else None,
+                    reused=None, tok_s_window_s=3.0 if live["state"] == "generating" else None)
+        hist = list(self.history)
+        e = self.engine
+        engine = {"model": self.model, "max_context": e.ctx, "images": self.vision_ok, "gen": 1, "family": "nemochonk",
+                  "expert_slots": e.slots, "expert_cache_mib": e.slot_mib, "experts": e.experts}
+        tel = self.telemetry.snapshot() if self.telemetry else {"now": {}, "history": {}, "static": {}}
+        t = self.totals
+        last = hist[-1] if hist else None
+        cache = {"enabled": False, "requests": t["requests"], "prompt_tokens": t["prompt_tokens"], "reused_tokens": t["reused"],
+                 "requests_reused": sum(1 for r in hist if r.get("reused")),
+                 "last_prompt": last["prompt_tokens"] if last else None, "last_reused": last.get("reused") if last else None}
+        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+                "conversation_cache": cache, "requests_kept": len(hist), "totals": dict(t),
+                "hardware": tel["now"], "hardware_static": tel["static"], "history": tel["history"], "time": now}
 
     def picture_rows(self, images) -> str | None:
         """The [IMG] rows of all the request's pictures, in order, written to a file for the engine (None: no picture)."""
@@ -322,8 +370,12 @@ class Service:
     def run(self, req: dict, emit):
         """emit(kind, delta) for 'text' / 'reasoning'; returns (reply, done fields)."""
         enc = self.tok.encode_chat_completion(build_request(req, self.effort))
-        self.live["state"] = "reading" if enc.images else self.live["state"]
-        emb = self.picture_rows(enc.images)
+        if enc.images:
+            self.live.update(state="reading", phase="reading the pictures")
+        try:
+            emb = self.picture_rows(enc.images)
+        finally:
+            self.live["phase"] = None
         ids = list(enc.tokens)
         max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 8192)
         max_new = max(1, min(max_new, self.engine.ctx - len(ids) - 1))
@@ -341,16 +393,32 @@ class Service:
 
         live = self.live
         live["queued"] += 1
-        gen = {"n": 0, "t": None}
+        gen = {"n": 0, "t": None, "recent": collections.deque()}
+        read = {"t": None, "first": None}
+
+        def progress(done_tokens, total):
+            now = time.time()
+            if read["t"] is None:
+                read["t"], read["first"] = now, done_tokens
+            live["prompt_read"] = done_tokens
+            if now > read["t"] + 0.5:
+                live["prefill_tok_s_mean"] = round((done_tokens - read["first"]) / (now - read["t"]), 1)
 
         def on_token(t):
             now = time.time()
             if gen["t"] is None:
                 gen["t"] = now
-                live["state"] = "generating"
+                live.update(state="generating", prompt_read=None, first_token=now)
             gen["n"] += 1
+            live["generated"] = gen["n"]
+            rec = gen["recent"]                     # the rate over the last 3 s, and the mean since the first token
+            rec.append(now)
+            while rec and rec[0] < now - 3.0:
+                rec.popleft()
+            if len(rec) > 1:
+                live["tok_s"] = round((len(rec) - 1) / max(rec[-1] - rec[0], 1e-3), 1)
             if gen["n"] > 1:
-                live["tok_s"] = (gen["n"] - 1) / max(now - gen["t"], 1e-3)
+                live["tok_s_mean"] = round((gen["n"] - 1) / max(now - gen["t"], 1e-3), 1)
             kind, d = rep.feed(t)
             if d:
                 emit(kind, d)
@@ -360,11 +428,15 @@ class Service:
         try:
             with self.engine.lock:
                 live["queued"] -= 1
-                live.update(state="reading", prompt_total=len(ids), tok_s=0.0)
                 t0 = time.time()
-                done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"], emb)
+                live.update(state="reading", prompt_tokens=len(ids), prompt_total=len(ids), prompt_read=0, max_tokens=max_new,
+                            generated=0, started=t0, tok_s=None, tok_s_mean=None, prefill_tok_s_mean=None)
+                done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"], emb, progress)
         finally:
             live["state"] = "idle"
+            for k in ("prompt_tokens", "prompt_read", "prompt_total", "max_tokens", "generated", "started", "first_token",
+                      "tok_s", "tok_s_mean", "prefill_tok_s_mean"):
+                live.pop(k, None)
             if emb:
                 try:
                     os.remove(emb)
@@ -374,10 +446,24 @@ class Service:
         if d:
             emit(kind, d)
         done["wall_s"] = time.time() - t0
-        self.requests.insert(0, {"time": t0, "prompt_tokens": done["prompt"], "completion_tokens": done["produced"],
-                                 "prompt_ms": done["prompt_ms"], "gen_ms": done["gen_ms"],
-                                 "tok_s": 1000 * done["produced"] / max(done["gen_ms"], 1e-3), "finish": done["finish"]})
-        del self.requests[20:]
+        n, reused = done["produced"], done["reused"]
+        self.history.append({
+            "id": "nc-" + uuid.uuid4().hex[:12], "time": t0, "duration_s": round(done["wall_s"], 1), "finish": done["finish"],
+            "gen": 1, "prompt_tokens": done["prompt"], "reused": reused, "output_tokens": n,
+            "prompt_total": done["prompt"], "prompt_read": done["prompt"] - (reused or 0),
+            "prompt_ms": done["prompt_ms"], "decode_ms": done["gen_ms"],
+            "decode_tok_s": round(1000 * n / done["gen_ms"], 1) if n >= 2 and done["gen_ms"] > 0 else None,
+            "hit_rate": None, "pcie_share": None, "pictures": len(enc.images) or None,
+            "drafts_offered": done["drafts"], "drafts_accepted": done["accepted"]})
+        t = self.totals
+        t["requests"] += 1
+        t["prompt_tokens"] += done["prompt"]
+        t["reused"] += reused or 0
+        t["output_tokens"] += n
+        t["prompt_ms"] += done["prompt_ms"]
+        t["decode_ms"] += done["gen_ms"]
+        t["drafts_offered"] += done["drafts"] or 0
+        t["drafts_accepted"] += done["accepted"] or 0
         log(f"done: prompt {done['prompt']} tok in {done['prompt_ms']:.0f} ms, {done['produced']} generated in {done['gen_ms']:.0f} ms"
             f" ({1000 * done['produced'] / max(done['gen_ms'], 1e-3):.1f} tok/s), finish {done['finish']}")
         return rep, done
@@ -444,8 +530,7 @@ def make_handler(svc: Service):
                                  "images": svc.vision_ok, "api_key": False, "image_generation": False, "loaded": True,
                                  "service": "strata"})
             elif path == "/metrics":
-                self._json(200, {"live": dict(svc.live, model=svc.model), "hardware": {}, "hardware_static": {},
-                                 "engine": {"model": svc.model}, "history": {}, "requests": list(svc.requests)})
+                self._json(200, svc.metrics("requests=all" in self.path))
             elif self.path.startswith("/v1/models"):
                 self._json(200, {"object": "list", "data": [{"id": svc.model, "object": "model", "owned_by": "local",
                                                               "context_length": svc.engine.ctx, "max_model_len": svc.engine.ctx}]})
