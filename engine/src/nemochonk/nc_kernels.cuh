@@ -670,10 +670,81 @@ __global__ void __launch_bounds__(256) k_att1v(const float* __restrict__ qr, int
 #pragma unroll
     for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = v[h];
 }
+/// Version 3 (NC_ATT_SUB): a block takes SUB chunks of 32 keys in turn with a running softmax (max and sum per head,
+/// the value sums rescaled), so a row writes kTopAtt / (32 SUB) partial results instead of 64.
+template <int SUB>
+__global__ void __launch_bounds__(256) k_att1s(const float* __restrict__ qr, int ldr, const __half* __restrict__ K, const __half* __restrict__ V,
+                                               const int* __restrict__ sels, const Ctl* C, float* __restrict__ parts, int t0 = 0) {
+    constexpr int NB = kTopAtt / (kAttChunk * SUB);
+    const int id = threadIdx.x, w = id >> 5, l = id & 31, c = blockIdx.x % NB, t = blockIdx.x / NB;
+    const int nk = C->pos + t0 + t + 1, n = min(nk, kTopAtt);
+    const int* sel = nk > kTopAtt ? sels + (size_t) t * kTopAtt : nullptr;
+    const int base = c * kAttChunk * SUB;
+    if (base >= n) return;
+    __shared__ uint32_t kv[kAttChunk * 129];
+    __shared__ float4 q4[16 * 64];
+    __shared__ float p[16][kAttChunk], al[16];
+    const float* q = qr + (size_t) t * ldr;
+    for (int i = id; i < 16 * 64; i += 256) q4[i] = *(const float4*) (q + i * 4);
+    float v[16];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) v[h] = 0.f;
+    float Ma = -INFINITY, Mb = -INFINITY, La = 0.f, Lb = 0.f;
+    for (int s = 0; s < SUB; ++s) {
+        const int n0 = base + s * kAttChunk, cnt = min(n - n0, kAttChunk);
+        if (cnt <= 0) break;
+        __syncthreads();
+        for (int i = id; i < kAttChunk * 128; i += 256) {
+            const int r = i >> 7, cw = i & 127;
+            kv[r * 129 + cw] = r < cnt ? kv_word(K, sel ? sel[n0 + r] : n0 + r, cw, kKsOff) : 0u;
+        }
+        __syncthreads();
+        {
+            const float* qa = (const float*) q4 + (w * 2) * 256, *qb = qa + 256;
+            const uint32_t* kr = kv + l * 129;
+            float a = 0.f, b = 0.f;
+#pragma unroll 8
+            for (int d = 0; d < 128; ++d) {
+                const float2 x = __half22float2(*(const __half2*) (kr + d));
+                a = fmaf(x.x, qa[2 * d], fmaf(x.y, qa[2 * d + 1], a));
+                b = fmaf(x.x, qb[2 * d], fmaf(x.y, qb[2 * d + 1], b));
+            }
+            a = l < cnt ? a * 0.0625f : -INFINITY; b = l < cnt ? b * 0.0625f : -INFINITY;
+            float ma = a, mb = b;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) { ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, d)); mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, d)); }
+            const float na = fmaxf(Ma, ma), nb = fmaxf(Mb, mb);
+            const float aa = expf(Ma - na), ab = expf(Mb - nb);   // 0 on the first chunk (Ma = -inf)
+            const float ea = l < cnt ? expf(a - na) : 0.f, eb = l < cnt ? expf(b - nb) : 0.f;
+            p[w * 2][l] = ea; p[w * 2 + 1][l] = eb;
+            La = La * aa + warp_sum(ea); Lb = Lb * ab + warp_sum(eb);
+            Ma = na; Mb = nb;
+            if (l == 0) { al[w * 2] = aa; al[w * 2 + 1] = ab; }
+        }
+        __syncthreads();
+        for (int i = id; i < kAttChunk * 128; i += 256) {
+            const int r = i >> 7, cw = i & 127;
+            kv[r * 129 + cw] = r < cnt ? kv_word(V, sel ? sel[n0 + r] : n0 + r, cw, kVsOff) : 0u;
+        }
+        __syncthreads();
+        const __half* vh = (const __half*) kv;
+#pragma unroll
+        for (int h = 0; h < 16; ++h) v[h] *= al[h];
+        for (int r = 0; r < cnt; ++r) {
+            const float x = __half2float(vh[r * 258 + id]);
+#pragma unroll
+            for (int h = 0; h < 16; ++h) v[h] = fmaf(p[h][r], x, v[h]);
+        }
+    }
+    float* o = parts + (size_t) t * kAttBlocks * kAttPart + (size_t) c * kAttPart;
+    if (l == 0) { o[(w * 2) * 258] = Ma; o[(w * 2) * 258 + 1] = La; o[(w * 2 + 1) * 258] = Mb; o[(w * 2 + 1) * 258 + 1] = Lb; }
+#pragma unroll
+    for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = v[h];
+}
 /// Joins the chunks: o[16 * 256].  One block per head, 256 threads.
-__global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os, int t0 = 0) {
+__global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os, int t0 = 0, int per = kAttChunk) {
     const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;
-    const int nc = (min(C->pos + t0 + t + 1, kTopAtt) + kAttChunk - 1) / kAttChunk;
+    const int nc = (min(C->pos + t0 + t + 1, kTopAtt) + per - 1) / per;
     const float* part = parts + (size_t) t * kAttBlocks * kAttPart;
     float* o = os + (size_t) t * 4096;
     float m = -INFINITY;
@@ -985,17 +1056,44 @@ __device__ __forceinline__ void exp_rows(const uint8_t* codes, const uint8_t* sc
 /// grp_n[e] = the group's size if e leads it, else 0; grp_e[e][j] its entries.  The exp kernels then skip the scan.
 template <int GS>
 __global__ void __launch_bounds__(1024) k_groups(const int* __restrict__ ent_slot, int ne, int* __restrict__ grp_n, int* __restrict__ grp_e) {
-    __shared__ int sl[kEnt];
-    for (int i = threadIdx.x; i < ne; i += 1024) sl[i] = ent_slot[i];
+    // version 2: rank of each entry among the entries of its slot (shared atomics), offsets by a prefix sum over the
+    // slots, then groups of GS consecutive ranks; the first of each group leads it.  (Version 1 compared every pair.)
+    constexpr int kS = 2048;   // slot ids (the pool has fewer slots; a larger id stays alone)
+    __shared__ int cnt[kS], off[kS];
+    __shared__ int ord[kEnt], rk[kEnt], part[1024];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < kS; i += 1024) cnt[i] = 0;
     __syncthreads();
-    for (int e = threadIdx.x; e < ne; e += 1024) {
-        const int s = sl[e];
+    for (int e = tid; e < ne; e += 1024) {
+        const int s = ent_slot[e];
+        rk[e] = s >= 0 && s < kS ? atomicAdd(&cnt[s], 1) : -1;
+    }
+    __syncthreads();
+    // exclusive prefix sum of cnt: 4 per thread, then over the 1024 partial sums
+    int loc[kS / 1024], sum = 0;
+#pragma unroll
+    for (int j = 0; j < kS / 1024; ++j) { loc[j] = sum; sum += cnt[tid * (kS / 1024) + j]; }
+    part[tid] = sum;
+    __syncthreads();
+    for (int d = 1; d < 1024; d <<= 1) {
+        const int v = tid >= d ? part[tid - d] : 0;
+        __syncthreads();
+        part[tid] += v;
+        __syncthreads();
+    }
+    const int base = part[tid] - sum;
+#pragma unroll
+    for (int j = 0; j < kS / 1024; ++j) off[tid * (kS / 1024) + j] = base + loc[j];
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) if (rk[e] >= 0) ord[off[ent_slot[e]] + rk[e]] = e;
+    __syncthreads();
+    for (int e = tid; e < ne; e += 1024) {
+        const int s = ent_slot[e], r = rk[e];
         int n = 0;
-        if (s >= 0) {
-            int before = 0;
-            for (int i = 0; i < e; ++i) before += sl[i] == s;
-            if (before % GS == 0)
-                for (int i = e; i < ne && n < GS; ++i) if (sl[i] == s) grp_e[e * kGrpMax + n++] = i;
+        if (s >= 0 && r < 0) { grp_e[e * kGrpMax] = e; n = 1; }          // a slot past the table: alone
+        else if (r >= 0 && r % GS == 0) {
+            n = min(GS, cnt[s] - r);
+            for (int j = 0; j < n; ++j) grp_e[e * kGrpMax + j] = ord[off[s] + r + j];
         }
         grp_n[e] = n;
     }

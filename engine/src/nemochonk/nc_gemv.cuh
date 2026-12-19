@@ -286,6 +286,28 @@ __global__ void __launch_bounds__(256) k_gemm(const uint32_t* __restrict__ W, co
         }
     }
 }
+/// The window's x quantized once per call for k_gemm8 (NC_GEMM8_PRE): int8 [T][cols] and one scale per 32 columns.
+struct Gemm8Scratch { int8_t* q = nullptr; float* d = nullptr; size_t cap = 0; };
+inline Gemm8Scratch& gemm8_scratch() { static Gemm8Scratch s; return s; }
+/// Call once before any graph capture: room for T rows of up to cols columns.
+inline void gemm8_init(int T, int cols) {
+    Gemm8Scratch& s = gemm8_scratch();
+    if (s.q) return;
+    s.cap = (size_t) T * cols;
+    if (cudaMalloc(&s.q, s.cap) != cudaSuccess || cudaMalloc(&s.d, s.cap / 32 * sizeof(float)) != cudaSuccess) { s.q = nullptr; s.d = nullptr; s.cap = 0; cudaGetLastError(); }
+}
+/// One warp per 32 columns of one row: absmax, scale, int8.
+__global__ void k_qx(const float* __restrict__ x, int ldx, int cols, int8_t* __restrict__ q, float* __restrict__ d, int T) {
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31, nb = cols / 32;
+    if (g >= T * nb) return;
+    const int t = g / nb, b = g % nb;
+    const float v = x[(size_t) t * ldx + b * 32 + l];
+    float m = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    q[(size_t) t * cols + b * 32 + l] = (int8_t) __float2int_rn(m > 0.f ? v * (127.f / m) : 0.f);
+    if (l == 0) d[(size_t) t * nb + b] = m / 127.f;
+}
 /// NC_GEMM8: the same tiles in integers.  Per half-superblock (32 columns): x is quantized per token to int8 (absmax /
 /// 127), the weights' B-bit codes (B <= 8) are int8 as they are, dp4a sums 4 products at a time; each 32-column block
 /// adds its integer sums times both scales.  64 or 128 rows x 128 tokens per block, like k_gemm.
@@ -295,9 +317,9 @@ template <int B> __device__ __forceinline__ int nc_ival(const uint32_t* w, int i
     if (sh + B <= 32) return (int) (w[k] << (32 - B - sh)) >> (32 - B);
     return (int) ((w[k] >> sh | w[k + 1] << (32 - sh)) << (32 - B)) >> (32 - B);
 }
-template <int B, int ACT, int RB>
+template <int B, int ACT, int RB, bool PRE>
 __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y,
-                                                int ldy, int rows, int nsb, int T) {
+                                                int ldy, int rows, int nsb, int T, const int8_t* __restrict__ xq = nullptr, const float* __restrict__ xd = nullptr) {
     constexpr int BR = RB * 32, RT = BR / 16, WL = BR + 4, XL = 132, NV = BR / 8;
     __shared__ int4 ws4[8 * WL / 4];   // [word k 0..7][row]: 4 int8 codes of columns 4k..4k+3
     __shared__ int4 xs4[8 * XL / 4];   // [word k][token]
@@ -318,7 +340,13 @@ __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, c
     for (int sb = 0; sb < nsb; ++sb) {
         for (int h = 0; h < 2; ++h) {
             __syncthreads();
-            {   // x: token t = tid / 2, 16 columns each; the pair shares one scale
+            if (PRE) {   // x already int8: token t = tid / 2, 4 words each
+                const int t = tid >> 1, hw = tid & 1, cols = nsb * 64;
+                int4 v = make_int4(0, 0, 0, 0);
+                if (t < T) v = *(const int4*) (xq + (size_t) t * cols + sb * 64 + h * 32 + hw * 16);
+                xs[(hw * 4 + 0) * XL + t] = v.x; xs[(hw * 4 + 1) * XL + t] = v.y; xs[(hw * 4 + 2) * XL + t] = v.z; xs[(hw * 4 + 3) * XL + t] = v.w;
+                if (hw == 0) dx[t] = t < T ? xd[(size_t) t * (cols / 32) + sb * 2 + h] : 0.f;
+            } else {   // x: token t = tid / 2, 16 columns each; the pair shares one scale
                 const int t = tid >> 1, c0 = (tid & 1) * 16;
                 float v[16];
                 if (t < T) {
@@ -422,11 +450,21 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
     const dim3 grid(blocks, 1);
     static const bool g8 = getenv("NC_GEMM8") ? atoi(getenv("NC_GEMM8")) != 0 : true;
     if (g8 && B <= 8) {
-        static const int rb8 = getenv("NC_GEMM8_RB") ? atoi(getenv("NC_GEMM8_RB")) : 2;   // 2 or 4: rows per block / 32 (0: as k_gemm)
-        if (rb8 == 2 && rb != 2) { k_gemm8<(B <= 8 ? B : 8), ACT, 2><<<dim3((groups + 1) / 2, 1), 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T); return; }
-        if (rb8 == 4 && rb != 4) { k_gemm8<(B <= 8 ? B : 8), ACT, 4><<<dim3((groups + 3) / 4, 1), 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T); return; }
-        if (rb == 2) k_gemm8<(B <= 8 ? B : 8), ACT, 2><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
-        else k_gemm8<(B <= 8 ? B : 8), ACT, 4><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+        constexpr int BB = B <= 8 ? B : 8;
+        static const int rb8 = getenv("NC_GEMM8_RB") ? atoi(getenv("NC_GEMM8_RB")) : 2;   // 2 or 4: rows per block / 32
+        static const bool pre = getenv("NC_GEMM8_PRE") ? atoi(getenv("NC_GEMM8_PRE")) != 0 : true;
+        const int r = rb8 == 4 ? 4 : 2;
+        const dim3 g((groups + r - 1) / r, 1);
+        Gemm8Scratch& sc = gemm8_scratch();
+        if (pre && sc.q && (size_t) T * cols <= sc.cap) {
+            const int nw = T * (cols / 32);
+            k_qx<<<(nw + 7) / 8, 256, 0, st>>>(x, ldx, cols, sc.q, sc.d, T);
+            if (r == 2) k_gemm8<BB, ACT, 2, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
+            else k_gemm8<BB, ACT, 4, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
+        } else {
+            if (r == 2) k_gemm8<BB, ACT, 2, false><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+            else k_gemm8<BB, ACT, 4, false><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+        }
         return;
     }
     if (rb == 2) k_gemm<B, ACT, 2><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);

@@ -262,6 +262,7 @@ struct Engine {
         m_mix.n1 = norm("b40.ffn_norm.weight"); m_ffn.n1 = norm("mtp_norm.weight");
         mtp_ne = vec("mtp_norm_e.weight"); mtp_nh = vec("mtp_norm_h.weight");
         const size_t T = kMaxT;
+        gemm8_init(128, 12288);   // the int8 GEMM's quantized x: 128 rows of up to 12288 columns
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
         mix = dev<float>(T * kDim); h1 = dev<float>(T * 12288); sh = dev<float>(T * kDim); acc = dev<float>(T * kLat); z = dev<float>(T * kLat);
         up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>((size_t) kHeadRows * 262144);
@@ -496,9 +497,13 @@ struct Engine {
                     for (int x = 0; x < ts2; ++x) k_topsel<<<n, 1024, 0, st>>>(isc, C, ctx, sel, t0);
                 }
                 P(7);
-                k_att1v<<<n * kAttBlocks, 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                static const int asub = env_int("NC_ATT_SUB", 4);   // chunks of 32 keys per block (1: version 2)
+                if (asub == 4) k_att1s<4><<<n * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                else if (asub == 2) k_att1s<2><<<n * (kTopAtt / (kAttChunk * 2)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                else if (asub == 8) k_att1s<8><<<n * (kTopAtt / (kAttChunk * 8)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                else k_att1v<<<n * kAttBlocks, 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 P(8);
-                k_att2<<<n * 16, 256, 0, st>>>(part, C, att + (size_t) t0 * 4096, t0);
+                k_att2<<<n * 16, 256, 0, st>>>(part, C, att + (size_t) t0 * 4096, t0, (asub == 2 || asub == 4 || asub == 8 ? asub : 1) * kAttChunk);
             }
             P(9);
             gv(l.out, 0, att, 4096, mix, kDim, T);
