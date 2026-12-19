@@ -882,6 +882,123 @@ __global__ void __launch_bounds__(256) k_att1s(const float* __restrict__ qr, int
 #pragma unroll
     for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = v[h];
 }
+/// Version 4 (NC_ATTQ, 8-bit keys): the 16 query heads quantized per head to int8, scores by dp4a against the stored int8
+/// keys; values: thread = (quarter of the chunk's keys, 4 dims) with the 16 heads' sums in registers.  Running softmax
+/// over SUB chunks of 32 keys as in version 3.
+template <int SUB>
+__global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int ldr, const __half* __restrict__ K, const __half* __restrict__ V,
+                                               const int* __restrict__ sels, const Ctl* C, float* __restrict__ parts, int t0 = 0) {
+    constexpr int NB = kTopAtt / (kAttChunk * SUB), KL = 68;
+    const int id = threadIdx.x, w = id >> 5, l = id & 31, c = blockIdx.x % NB, t = blockIdx.x / NB;
+    const int nk = C->pos + t0 + t + 1, n = min(nk, kTopAtt);
+    const int* sel = nk > kTopAtt ? sels + (size_t) t * kTopAtt : nullptr;
+    const int base = c * kAttChunk * SUB;
+    if (base >= n) return;
+    __shared__ __align__(16) int qq[16 * 64];          // [head][word]
+    __shared__ __align__(16) int kk[kAttChunk * KL];   // [key][word] (+4 pad)
+    __shared__ __align__(16) int vv[kAttChunk * 64];   // [key][word]
+    __shared__ __align__(16) float pT[kAttChunk][16];  // [key][head], already times the key's value scale
+    __shared__ float qsc[16], ksc[kAttChunk], vsc[kAttChunk], al[16];
+    __shared__ __align__(16) float red[16 * 256];
+    {   // queries: thread = (head id / 16, 16 dims)
+        const int h = id >> 4, part = id & 15;
+        const float* q = qr + (size_t) t * ldr + h * 256 + part * 16;
+        float v[16], m = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) { v[j] = q[j]; m = fmaxf(m, fabsf(v[j])); }
+#pragma unroll
+        for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float inv = m > 0.f ? 127.f / m : 0.f;
+#pragma unroll
+        for (int wd = 0; wd < 4; ++wd) {
+            int x = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) x |= (__float2int_rn(v[wd * 4 + j] * inv) & 0xff) << (8 * j);
+            qq[h * 64 + part * 4 + wd] = x;
+        }
+        if (part == 0) qsc[h] = m / 127.f * 0.0625f;
+    }
+    float acc[16][4];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
+    float Ma = -INFINITY, Mb = -INFINITY, La = 0.f, Lb = 0.f;
+    const int kq = id >> 6, dw = id & 63;   // values: quarter kq of the keys, dims 4 dw .. 4 dw + 3
+    for (int s = 0; s < SUB; ++s) {
+        const int n0 = base + s * kAttChunk, cnt = min(n - n0, kAttChunk);
+        if (cnt <= 0) break;
+        __syncthreads();
+        for (int i = id; i < kAttChunk * 16; i += 256) {   // 32 keys x 16 int4 (256 bytes) for K and for V
+            const int r = i >> 4, c4 = i & 15;
+            int4 kv4 = make_int4(0, 0, 0, 0), vv4 = make_int4(0, 0, 0, 0);
+            if (r < cnt) {
+                const long long row = (long long) (sel ? sel[n0 + r] : n0 + r) * c_kvs;
+                kv4 = __ldg((const int4*) ((const int8_t*) K + row) + c4);
+                vv4 = __ldg((const int4*) ((const int8_t*) V + row) + c4);
+                if (c4 == 0) { ksc[r] = __ldg((const float*) ((const int8_t*) K + row + kKsOff)); vsc[r] = __ldg((const float*) ((const int8_t*) V + row + kVsOff)); }
+            }
+            *(int4*) (kk + r * KL + c4 * 4) = kv4;
+            *(int4*) (vv + r * 64 + c4 * 4) = vv4;
+        }
+        __syncthreads();
+        {   // scores: warp w = heads 2w, 2w + 1; lane = key
+            const int* kr = kk + l * KL;
+            const int* qa = qq + (w * 2) * 64, *qb = qa + 64;
+            int a = 0, b = 0;
+#pragma unroll 4
+            for (int c4 = 0; c4 < 16; ++c4) {
+                const int4 x = *(const int4*) (kr + c4 * 4), ya = *(const int4*) (qa + c4 * 4), yb = *(const int4*) (qb + c4 * 4);
+                a = __dp4a(x.x, ya.x, __dp4a(x.y, ya.y, __dp4a(x.z, ya.z, __dp4a(x.w, ya.w, a))));
+                b = __dp4a(x.x, yb.x, __dp4a(x.y, yb.y, __dp4a(x.z, yb.z, __dp4a(x.w, yb.w, b))));
+            }
+            const float sk = l < cnt ? ksc[l] : 0.f;
+            float fa = l < cnt ? (float) a * qsc[w * 2] * sk : -INFINITY, fb = l < cnt ? (float) b * qsc[w * 2 + 1] * sk : -INFINITY;
+            float ma = fa, mb = fb;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) { ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, d)); mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, d)); }
+            const float na = fmaxf(Ma, ma), nb = fmaxf(Mb, mb);
+            const float aa = expf(Ma - na), ab = expf(Mb - nb);
+            const float ea = l < cnt ? expf(fa - na) : 0.f, eb = l < cnt ? expf(fb - nb) : 0.f;
+            const float vs = l < cnt ? vsc[l] : 0.f;
+            pT[l][w * 2] = ea * vs; pT[l][w * 2 + 1] = eb * vs;
+            La = La * aa + warp_sum(ea); Lb = Lb * ab + warp_sum(eb);
+            Ma = na; Mb = nb;
+            if (l == 0) { al[w * 2] = aa; al[w * 2 + 1] = ab; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 16; ++h) { const float f = al[h]; acc[h][0] *= f; acc[h][1] *= f; acc[h][2] *= f; acc[h][3] *= f; }
+        for (int r = kq * 8; r < kq * 8 + 8 && r < cnt; ++r) {
+            const int vw = vv[r * 64 + dw];
+            const float v0 = (float) (int8_t) vw, v1 = (float) (int8_t) (vw >> 8), v2 = (float) (int8_t) (vw >> 16), v3 = (float) (int8_t) (vw >> 24);
+#pragma unroll
+            for (int h4 = 0; h4 < 4; ++h4) {
+                const float4 p = *(const float4*) &pT[r][h4 * 4];
+                const float pp[4] = {p.x, p.y, p.z, p.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float* A = acc[h4 * 4 + j];
+                    A[0] = fmaf(pp[j], v0, A[0]); A[1] = fmaf(pp[j], v1, A[1]); A[2] = fmaf(pp[j], v2, A[2]); A[3] = fmaf(pp[j], v3, A[3]);
+                }
+            }
+        }
+    }
+    // the four quarters' sums: 3, 2, 1 add into red in turn, then quarter 0 adds its own and writes
+    float* o = parts + (size_t) t * kAttBlocks * kAttPart + (size_t) c * kAttPart;
+    if (l == 0) { o[(w * 2) * 258] = Ma; o[(w * 2) * 258 + 1] = La; o[(w * 2 + 1) * 258] = Mb; o[(w * 2 + 1) * 258 + 1] = Lb; }
+    for (int q = 3; q >= 0; --q) {
+        __syncthreads();
+        if (kq == q)
+#pragma unroll
+            for (int h = 0; h < 16; ++h)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float* r = red + h * 256 + dw * 4 + j;
+                    *r = (q == 3 ? 0.f : *r) + acc[h][j];
+                }
+    }
+    __syncthreads();
+    for (int i = id; i < 16 * 256; i += 256) o[(i >> 8) * 258 + 2 + (i & 255)] = red[i];
+}
 /// Joins the chunks: o[16 * 256].  One block per head, 256 threads.
 __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os, int t0 = 0, int per = kAttChunk) {
     const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;

@@ -506,7 +506,9 @@ struct Engine {
                 }
                 P(7);
                 static const int asub = env_int("NC_ATT_SUB", 4);   // chunks of 32 keys per block (1: version 2)
-                if (asub == 4) k_att1s<4><<<n * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                static const bool attq = env_int("NC_ATTQ", 1) != 0;
+                if (asub == 4 && attq && kv8) k_att1q<4><<<n * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                else if (asub == 4) k_att1s<4><<<n * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 else if (asub == 2) k_att1s<2><<<n * (kTopAtt / (kAttChunk * 2)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 else if (asub == 8) k_att1s<8><<<n * (kTopAtt / (kAttChunk * 8)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 else k_att1v<<<n * kAttBlocks, 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
