@@ -722,6 +722,7 @@ struct Engine {
                 if (!prof_out.empty()) prof_out[(size_t) mi * kExperts + (e < 0 ? -1 - e : e)] += 1.f;
                 if (e < 0) continue;
                 ++n_miss;
+                if (at[e] < 0) ++n_distinct;
                 if (at[e] < 0 || j[at[e]].nt == kJobT) { at[e] = (int16_t) n; j[n].rec = rec(mi, e); j[n++].nt = 0; }
                 CpuJob& J = j[at[e]]; J.tok[J.nt] = t; J.w[J.nt++] = H.w[t][k];
             }
@@ -879,7 +880,7 @@ struct Engine {
     }
     /// T tokens at `pos`: hbest / logits hold their results.  The caller then moves pos by what it accepts.
     double lay_ms[32] = {}, lay_wait[32] = {}, t_wait_last = 0; int64_t lay_jobs[32] = {};
-    double tl_sum[4] = {}; int tl_cnt = 0;
+    double tl_sum[4] = {}; int tl_cnt = 0; int64_t n_distinct = 0;
     bool tl_on = false; std::vector<std::pair<int, Clock::time_point>> tl_host;
     void step(const int* tok, int T) {
         const auto s0 = Clock::now();
@@ -1048,6 +1049,7 @@ int main(int argc, char** argv) {
         fwrite(ik.data(), 2, ik.size(), f); fwrite(sc.data(), 4, sc.size(), f); fwrite(sl.data(), 4, sl.size(), f); fclose(f);
         fprintf(stderr, "indexer dump: layer %d, %d keys\n", lm, nk);
     }
+    fprintf(stderr, "prompt: %.1f distinct host experts per window\n", (double) E.n_distinct / std::max<int64_t>(1, E.n_steps));
     fprintf(stderr, "prompt %zu tokens, %.1f tok/s (per window: host experts %.2f ms, waits for the card %.2f ms, %.1f jobs, %.1f host experts of %.1f)\n",
             tok.size(), tok.size() / ms_since(t0) * 1e3, E.t_cpu / std::max<int64_t>(1, E.n_steps), E.t_wait / std::max<int64_t>(1, E.n_steps),
             (double) E.n_jobs / std::max<int64_t>(1, E.n_steps), (double) E.n_miss / std::max<int64_t>(1, E.n_steps), (double) E.n_used / std::max<int64_t>(1, E.n_steps));

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <malloc.h>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -107,9 +108,9 @@ constexpr int kG1 = kHid / 16, kG2 = kLat / 16;   // row groups of w1 and w2
 constexpr int kC1 = 16, kC2 = 4;                  // groups per task
 constexpr int kT1 = kG1 / kC1, kT2 = kG2 / kC2;
 
-struct alignas(64) Slot {                         // one job's intermediate state
-    alignas(64) float h[kJobT][kHid];
-    Act2 a2[kJobT];
+struct alignas(64) Slot {                         // one job's intermediate state: its rows in the shared pools
+    float (*h)[kHid] = nullptr;
+    Act2* a2 = nullptr;
     std::atomic<int> left{0};                     // w1 tasks not finished
     std::atomic<int> ready{0};
 };
@@ -163,6 +164,9 @@ struct CpuPool::Impl {
     std::condition_variable cv;
     uint32_t epoch = 0;
 
+    // the jobs' rows: at most kMaxT * kTopK per layer, wherever the jobs split them
+    float (*hpool)[kHid] = (float (*)[kHid]) _aligned_malloc(sizeof(float) * kHid * (size_t) kMaxT * kTopK, 64);
+    Act2* a2pool = new Act2[(size_t) kMaxT * kTopK];
     Impl() : slot(new Slot[kMaxJobs]), a1(new Act1[kMaxT]) {}
 
     /// tokens t0 .. t0 + NT - 1 of job j on the rows of task c (the rows stay in the caches from one group of tokens to the next)
@@ -287,7 +291,8 @@ void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) 
     if (n <= 0) { memset(out, 0, sizeof(float) * (size_t) T * kLat); return; }
     for (int t = 0; t < T; ++t) quant<kLat>(x + (size_t) t * kLat, P.a1[t]);
     for (auto& w : P.w) memset(w.out, 0, sizeof(float) * (size_t) T * kLat);
-    for (int j = 0; j < n; ++j) {
+    for (int j = 0, off = 0; j < n; ++j) {
+        P.slot[j].h = P.hpool + off; P.slot[j].a2 = P.a2pool + off; off += jobs[j].nt;
         P.slot[j].left.store(kT1, std::memory_order_relaxed);
         P.slot[j].ready.store(0, std::memory_order_relaxed);
     }
