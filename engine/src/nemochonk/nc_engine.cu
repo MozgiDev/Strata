@@ -130,6 +130,7 @@ struct Engine {
     float skip_thr = 0.f; int skip_max = 0; bool skip_renorm = false; int64_t n_skip = 0;   // NC_SKIP
     std::vector<const uint8_t*> zt_host; const uint8_t** zt = nullptr;   // NC_ZC: experts per layer the card reads over PCIe
     int *grp_ord = nullptr, *grp_rk = nullptr;
+    int maxT = 512;
     int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
@@ -297,12 +298,14 @@ struct Engine {
         m_init.r[0] = -1.f; m_init.n1 = norm("b40.attention_norm.weight"); m_init.n2 = norm("b40.shortcut_moe_pre_norm.weight");
         m_mix.n1 = norm("b40.ffn_norm.weight"); m_ffn.n1 = norm("mtp_norm.weight");
         mtp_ne = vec("mtp_norm_e.weight"); mtp_nh = vec("mtp_norm_h.weight");
-        const size_t T = kMaxT;
+        // the card's window buffers for the largest window this run uses (NC_WIN, default 512; at most kMaxT)
+        maxT = std::max(16, std::min(kMaxT, env_int("NC_WIN", 512)));
+        const size_t T = (size_t) maxT;
         gemm8_init(128, 12288);   // the int8 GEMM's quantized x: 128 rows of up to 12288 columns
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
         mix = dev<float>(T * kDim); h1 = dev<float>(T * 12288); sh = dev<float>(T * kDim); acc = dev<float>(T * kLat); z = dev<float>(T * kLat);
         up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>((size_t) kHeadRows * 262144);
-        mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
+        mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) T * kTopK * kHid);
         ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw); qlin = dev<float>(T * kQkvRow);
         cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); cand_cnt_d = dev<int>(kHeadRows); HCd = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
         ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
@@ -1068,7 +1071,7 @@ struct Engine {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 512); bool srv = false;
+    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = std::max(16, std::min(kMaxT, env_int("NC_WIN", 512))); bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
