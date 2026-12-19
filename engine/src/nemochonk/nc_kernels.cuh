@@ -519,6 +519,64 @@ __global__ void __launch_bounds__(256) k_iscore4(const float* __restrict__ iq, c
                 }
     }
 }
+/// k_iscore4 in integers (NC_IDXQ, 8-bit keys): quantizes each query head once in registers across the 16 lanes,
+/// reads each 8-bit key as uint2 (8 bytes) + 1 scale on lane 0, computes 2 dp4a per (row, head).
+template <int R>
+__global__ void __launch_bounds__(256) k_iscore4q(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
+                                                  const Ctl* C, float* __restrict__ sc, int ctx, int t0) {
+    const int p0 = C->pos + t0, nkmax = p0 + R;
+    if (nkmax <= kTopAtt) return;
+    const int l = threadIdx.x & 15, half = (threadIdx.x >> 4) & 1, warp = threadIdx.x >> 5;
+    int2 qq[R][4];
+    float w[R][4];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4* x = (const float4*) (iq + (size_t) r * 512 + h * 128 + l * 8);
+            const float4 a = x[0], b = x[1];
+            float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                            fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+#pragma unroll
+            for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const int q0 = (__float2int_rn(a.x * inv) & 0xff) | ((__float2int_rn(a.y * inv) & 0xff) << 8)
+                         | ((__float2int_rn(a.z * inv) & 0xff) << 16) | ((__float2int_rn(a.w * inv) & 0xff) << 24);
+            const int q1 = (__float2int_rn(b.x * inv) & 0xff) | ((__float2int_rn(b.y * inv) & 0xff) << 8)
+                         | ((__float2int_rn(b.z * inv) & 0xff) << 16) | ((__float2int_rn(b.w * inv) & 0xff) << 24);
+            qq[r][h] = make_int2(q0, q1);
+            w[r][h] = mq[(size_t) r * ldr + 4736 + h] * 0.044194173824159216f * (m * (1.f / 127.f));
+        }
+    for (int base = (blockIdx.x * 8 + warp) * 2; base < nkmax; base += gridDim.x * 16) {
+        const int n = base + half;
+        int2 kv = make_int2(0, 0);
+        float ksc = 0.f;
+        if (n < nkmax) {
+            const int8_t* p = (const int8_t*) IK + (long long) n * c_kvs;
+            kv = __ldg((const int2*) (p + l * 8));
+            if (l == 0) ksc = __ldg((const float*) (p + kIsOff));
+        }
+        int d[R][4];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                int a = __dp4a(kv.x, qq[r][h].x, __dp4a(kv.y, qq[r][h].y, 0));
+#pragma unroll
+                for (int o = 8; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+                d[r][h] = a;
+            }
+        if (l == 0)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (n < p0 + r + 1) {
+                    float s = 0.f;
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) s = fmaf(w[r][h], (float) max(d[r][h], 0), s);
+                    sc[(size_t) r * ctx + n] = s * ksc;
+                }
+    }
+}
 /// k_iscore for a window's chunk of up to 16 rows: tiles of 128 keys, read once for all the rows (the one-key-per-thread
 /// kernel reads every key once per row).  Thread = (8 keys, 1 row), the 4 heads of its row: 32 sums over the 128 dims.
 /// The queries stay in shared memory; the keys pass through it 32 dims at a time, dims-major.  Grid-stride over tiles.
@@ -894,12 +952,17 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
     const int* sel = nk > kTopAtt ? sels + (size_t) t * kTopAtt : nullptr;
     const int base = c * kAttChunk * SUB;
     if (base >= n) return;
-    __shared__ __align__(16) int qq[16 * 64];          // [head][word]
-    __shared__ __align__(16) int kk[kAttChunk * KL];   // [key][word] (+4 pad)
-    __shared__ __align__(16) int vv[kAttChunk * 64];   // [key][word]
-    __shared__ __align__(16) float pT[kAttChunk][16];  // [key][head], already times the key's value scale
+    __shared__ __align__(16) int qq[16 * 64];          // [head][word] (4 KB)
+    __shared__ __align__(16) float pT[kAttChunk][16];  // [key][head], already times the key's value scale (2 KB)
     __shared__ float qsc[16], ksc[kAttChunk], vsc[kAttChunk], al[16];
-    __shared__ __align__(16) float red[16 * 256];
+    // kk + vv (16.9 KB) and red (16 KB) have disjoint lifetimes: aliasing them halves smem (39 -> 23 KB, 4 blocks/SM)
+    __shared__ __align__(16) union {
+        struct { int kk[kAttChunk * KL]; int vv[kAttChunk * 64]; } kv;
+        float red[16 * 256];
+    } su;
+    int* kk = su.kv.kk;
+    int* vv = su.kv.vv;
+    float* red = su.red;
     {   // queries: thread = (head id / 16, 16 dims)
         const int h = id >> 4, part = id & 15;
         const float* q = qr + (size_t) t * ldr + h * 256 + part * 16;

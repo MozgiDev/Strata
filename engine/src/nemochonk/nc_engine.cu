@@ -301,7 +301,7 @@ struct Engine {
         // the card's window buffers for the largest window this run uses (NC_WIN, default 512; at most kMaxT)
         maxT = std::max(16, std::min(kMaxT, env_int("NC_WIN", 512)));
         const size_t T = (size_t) maxT;
-        gemm8_init(128, 12288);   // the int8 GEMM's quantized x: 128 rows of up to 12288 columns
+        gemm8_init(maxT, 12288);   // the int8 GEMM's quantized x: maxT rows of up to 12288 columns (single 2D-grid launch)
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
         acc = dev<float>(T * kLat); z = dev<float>(T * kLat); hid = dev<float>(T * kDim);
         // Alias phase-exclusive scratch buffers (GDP mixer / MQA mixer / MoE+FFN / MTP init / Head) in one VRAM arena
@@ -572,6 +572,9 @@ struct Engine {
                     static const bool idxq = env_int("NC_IDXQ", 1) != 0;
                     if (it16 && n > 4 && kv8 && idxq) k_iscore16q<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
                     else if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
+                    else if (it16 && n == 1 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
+                    else if (it16 && n == 2 && kv8 && idxq) k_iscore4q<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
+                    else if (it16 && n <= 4 && kv8 && idxq) k_iscore4q<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
                     else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
                     else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
                     else if (it16 && n <= 4) k_iscore4<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);

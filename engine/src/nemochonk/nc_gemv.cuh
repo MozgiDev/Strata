@@ -133,6 +133,173 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2(const uint32_t* __restrict
 #pragma unroll
         for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
 }
+/// Signed int8 (4 bytes in a) dot unsigned uint8 (4 bytes in b), accumulated into c (native sm_61 instruction).
+__device__ __forceinline__ int nc_dp4a_su(int s8, uint32_t u8, int c) {
+    int r;
+    asm("dp4a.s32.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(s8), "r"(u8), "r"(c));
+    return r;
+}
+/// Unpack 4 signed 4-bit nibbles (low 16 bits of u) to 4 signed int8 bytes in 3 __byte_perm instructions.
+__device__ __forceinline__ int unpack4_s8(uint32_t u) {
+    const uint32_t sel = 0x3210u | ((u & 0x8888u) >> 1);
+    const uint32_t lo = __byte_perm(0x03020100u, 0x07060504u, u);
+    const uint32_t hi = __byte_perm(0xfbfaf9f8u, 0xfffefdfcu, u);
+    return (int) __byte_perm(lo, hi, sel);
+}
+/// Unpack 4 signed 6-bit values (low 24 bits of v) to 4 unsigned bytes (value + 32 in 0..63).
+__device__ __forceinline__ uint32_t unpack6_u8(uint32_t v) {
+    v ^= 0x00820820u;
+    return (v & 0x3fu) | ((v & 0xfc0u) << 2) | ((v & 0x3f000u) << 4) | ((v & 0xfc0000u) << 6);
+}
+/// Unpack 4 signed 5-bit values (low 20 bits of v) to 4 unsigned bytes (value + 16 in 0..31).
+__device__ __forceinline__ uint32_t unpack5_u8(uint32_t v) {
+    v ^= 0x00084210u;
+    return (v & 0x1fu) | ((v & 0x3e0u) << 3) | ((v & 0x7c00u) << 6) | ((v & 0xf8000u) << 9);
+}
+/// Extract `NB` bits starting at bit `bit` from word array `q`.
+__device__ __forceinline__ uint32_t extract_bits(const uint32_t* q, int bit) {
+    const int k = bit >> 5, sh = bit & 31;
+    return sh == 0 ? q[k] : (q[k] >> sh) | (q[k + 1] << (32 - sh));
+}
+/// One warp's 32 rows using int8 quantized x in shared memory (xq: [T][nsb*16] int, xd: [T][nsb*2] float, xsum: [T][nsb*2] int).
+template <int B, int T>
+__device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, const int* __restrict__ xq, int ldq,
+                                            const float* __restrict__ xd, const int* __restrict__ xsum, int ldd, int sb0, int nsb, float (&y)[T]) {
+#pragma unroll
+    for (int t = 0; t < T; ++t) y[t] = 0.f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint32_t s2 = w[0];
+        w += 32;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint32_t q[B + 1];
+#pragma unroll
+            for (int i = 0; i < B; ++i) q[i] = w[32 * i];
+            q[B] = 0;
+            w += 32 * B;
+            const float s = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff)));
+            const int blk = (sb0 + sb) * 2 + h;
+            int a[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if constexpr (B == 6) a[t] = -32 * xsum[t * ldd + blk];
+                else if constexpr (B == 5) a[t] = -16 * xsum[t * ldd + blk];
+                else a[t] = 0;
+            }
+            if constexpr (B == 8) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int w4 = (int) q[i];
+#pragma unroll
+                    for (int t = 0; t < T; ++t) a[t] = __dp4a(w4, xq[t * ldq + blk * 8 + i], a[t]);
+                }
+            } else if constexpr (B == 4) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int w0 = unpack4_s8(q[i]), w1 = unpack4_s8(q[i] >> 16);
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const int2 xv = *(const int2*) (xq + t * ldq + blk * 8 + 2 * i);
+                        a[t] = __dp4a(w0, xv.x, __dp4a(w1, xv.y, a[t]));
+                    }
+                }
+            } else if constexpr (B == 6) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t u4 = unpack6_u8(extract_bits(q, i * 24));
+#pragma unroll
+                    for (int t = 0; t < T; ++t) a[t] = nc_dp4a_su(xq[t * ldq + blk * 8 + i], u4, a[t]);
+                }
+            } else if constexpr (B == 5) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t u4 = unpack5_u8(extract_bits(q, i * 20));
+#pragma unroll
+                    for (int t = 0; t < T; ++t) a[t] = nc_dp4a_su(xq[t * ldq + blk * 8 + i], u4, a[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) y[t] = fmaf((float) a[t], s * xd[t * ldd + blk], y[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) y[t] *= 1.f / kScaleMul;
+}
+/// Quantized-x decode GEMV (B <= 8): stages x as int8 + per-32-col scale + sum in shared memory (4x smaller smem ->
+/// higher occupancy & single-pass dense FFN w2 at T=2), uses dp4a for inner products.
+template <int B, int T, int ACT, int KS>
+__global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
+    extern __shared__ int smem[];
+    x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS;
+    const int n = nsb * 64, nb = nsb * 2, ldq = n / 4;
+    int* xq = smem;
+    float* xd = (float*) (xq + T * ldq);
+    int* xsum = (int*) (xd + T * nb);
+    // Quantize T * n floats (T * nb blocks of 32): 8 threads per block of 32 (4 floats each)
+    for (int w = tid; w < T * ldq; w += kGvThreads) {
+        const int t = w / ldq, c = w - t * ldq;
+        const float4 v = *(const float4*) (x + (size_t) t * ldx + c * 4);
+        float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+        const float inv = m > 0.f ? 127.f / m : 0.f;
+        const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), d = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
+        xq[w] = (a & 0xff) | ((b & 0xff) << 8) | ((d & 0xff) << 16) | ((e & 0xff) << 24);
+        if constexpr (B == 5 || B == 6) {
+            int s = a + b + d + e;
+            s += __shfl_xor_sync(0xffffffffu, s, 1);
+            s += __shfl_xor_sync(0xffffffffu, s, 2);
+            s += __shfl_xor_sync(0xffffffffu, s, 4);
+            if ((w & 7) == 0) { xd[w >> 3] = m * (1.f / 127.f); xsum[w >> 3] = s; }
+        } else {
+            if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
+        }
+    }
+    __syncthreads();
+    const int sb0 = nsb * k / KS, sb1 = nsb * (k + 1) / KS;
+    const bool ok = g * 32 < rows;
+    float a[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) a[t] = 0.f;
+    if (ok && sb1 > sb0) {
+        const uint32_t* w = W + ((size_t) g * nsb + sb0) * sb_words(B) * 32 + lane;
+        gemv_rows_q<B, T>(w, xq, ldq, xd, xsum, nb, sb0, sb1 - sb0, a);
+    }
+    if (KS > 1) {
+        float* red = (float*) smem;
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) red[(wp * T + t) * 32 + lane] = a[t];
+        __syncthreads();
+        if (k != 0) return;
+#pragma unroll
+        for (int j = 1; j < KS; ++j)
+#pragma unroll
+            for (int t = 0; t < T; ++t) a[t] += red[((wp + j) * T + t) * 32 + lane];
+    }
+    const int row = g * 32 + lane;
+    if (ok && row < rows)
+#pragma unroll
+        for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
+}
+template <int B, int T, int ACT>
+inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
+    const int groups = (rows + 31) / 32;
+    int ks = 1;
+    while (ks < 8 && groups * ks < 1536) ks *= 2;
+    const int blocks = (groups + 8 / ks - 1) / (8 / ks);
+    const size_t xbytes = (size_t) T * (cols + (cols / 32) * (B == 5 || B == 6 ? 8 : 4));
+    const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max(xbytes, ks > 1 ? red : (size_t) 0);
+    switch (ks) {
+        case 1: k_gemv2q<B, T, ACT, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 2: k_gemv2q<B, T, ACT, 2><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 4: k_gemv2q<B, T, ACT, 4><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        default: k_gemv2q<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+    }
+}
 /// Version 3, for x too large for shared memory (T * cols > 12288 floats, e.g. the dense FFN's w2 at T >= 2): x is staged
 /// in chunks of 12288 / T columns; within each chunk the KS warps of a row group split the columns as in version 2.
 template <int B, int T, int ACT, int KS>
@@ -321,6 +488,10 @@ template <int B, int ACT, int RB, bool PRE>
 __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y,
                                                 int ldy, int rows, int nsb, int T, const int8_t* __restrict__ xq = nullptr, const float* __restrict__ xd = nullptr) {
     constexpr int BR = RB * 32, RT = BR / 16, WL = BR + 4, XL = 132, NV = BR / 8;
+    const int t0 = blockIdx.y * 128, Tn = min(128, T - t0);
+    if (Tn <= 0) return;
+    x += (size_t) t0 * ldx; y += (size_t) t0 * ldy;
+    if constexpr (PRE) { xq += (size_t) t0 * (nsb * 64); xd += (size_t) t0 * (nsb * 2); }
     __shared__ int4 ws4[8 * WL / 4];   // [word k 0..7][row]: 4 int8 codes of columns 4k..4k+3
     __shared__ int4 xs4[8 * XL / 4];   // [word k][token]
     __shared__ __align__(16) float sw[BR];
@@ -337,19 +508,20 @@ __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, c
     const int dr = tid % BR, dp = tid / BR, dg = g0 + (dr >> 5), dl = dr & 31;
     const bool dok = dg < groups;
     const uint32_t* wg = W + (size_t) (dok ? dg : 0) * nsb * sb_words(B) * 32 + dl;
+    const int b0 = dp * NV * B, w0 = b0 >> 5;
     for (int sb = 0; sb < nsb; ++sb) {
         for (int h = 0; h < 2; ++h) {
             __syncthreads();
-            if (PRE) {   // x already int8: token t = tid / 2, 4 words each
+            if constexpr (PRE) {   // x already int8: token t = tid / 2, 4 words each
                 const int t = tid >> 1, hw = tid & 1, cols = nsb * 64;
                 int4 v = make_int4(0, 0, 0, 0);
-                if (t < T) v = *(const int4*) (xq + (size_t) t * cols + sb * 64 + h * 32 + hw * 16);
+                if (t < Tn) v = *(const int4*) (xq + (size_t) t * cols + sb * 64 + h * 32 + hw * 16);
                 xs[(hw * 4 + 0) * XL + t] = v.x; xs[(hw * 4 + 1) * XL + t] = v.y; xs[(hw * 4 + 2) * XL + t] = v.z; xs[(hw * 4 + 3) * XL + t] = v.w;
-                if (hw == 0) dx[t] = t < T ? xd[(size_t) t * (cols / 32) + sb * 2 + h] : 0.f;
+                if (hw == 0) dx[t] = t < Tn ? xd[(size_t) t * (cols / 32) + sb * 2 + h] : 0.f;
             } else {   // x: token t = tid / 2, 16 columns each; the pair shares one scale
                 const int t = tid >> 1, c0 = (tid & 1) * 16;
                 float v[16];
-                if (t < T) {
+                if (t < Tn) {
                     const float4* p = (const float4*) (x + (size_t) t * ldx + sb * 64 + h * 32 + c0);
 #pragma unroll
                     for (int q = 0; q < 4; ++q) { const float4 f = p[q]; v[4 * q] = f.x; v[4 * q + 1] = f.y; v[4 * q + 2] = f.z; v[4 * q + 3] = f.w; }
@@ -369,29 +541,50 @@ __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, c
                 }
                 if ((tid & 1) == 0) dx[t] = m / 127.f;
             }
-            {   // w: row dr, columns dp * NV .. + NV - 1 of the half, as int8 words
+            {   // w: row dr, columns dp * NV .. + NV - 1 of the half, loading only the words this thread needs
                 int wv[NV / 4];
-                float sc = 0.f;
                 if (!dok) {
 #pragma unroll
                     for (int j = 0; j < NV / 4; ++j) wv[j] = 0;
+                    if (dp == 0) sw[dr] = 0.f;
                 } else {
                     const uint32_t* w = wg + (size_t) sb * sb_words(B) * 32;
-                    const uint32_t s2 = w[0];
-                    sc = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff))) * (1.f / kScaleMul);
-                    uint32_t q[B + 1];
+                    if (dp == 0) {
+                        const uint32_t s2 = w[0];
+                        sw[dr] = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff))) * (1.f / kScaleMul);
+                    }
+                    const uint32_t* wh = w + 32 * (1 + h * B + w0);
+                    if constexpr (B == 8) {
 #pragma unroll
-                    for (int i = 0; i < B; ++i) q[i] = w[32 * (1 + h * B + i)];
-                    q[B] = 0;
+                        for (int j = 0; j < NV / 4; ++j) wv[j] = (int) wh[32 * j];
+                    } else if constexpr (B == 4) {
 #pragma unroll
-                    for (int j = 0; j < NV / 4; ++j) {
-                        const int c = dp * NV + 4 * j;
-                        wv[j] = (nc_ival<B>(q, c) & 0xff) | ((nc_ival<B>(q, c + 1) & 0xff) << 8) | ((nc_ival<B>(q, c + 2) & 0xff) << 16) | ((nc_ival<B>(q, c + 3) & 0xff) << 24);
+                        for (int j = 0; j < NV / 8; ++j) {
+                            const uint32_t u = wh[32 * j];
+                            wv[2 * j] = unpack4_s8(u);
+                            wv[2 * j + 1] = unpack4_s8(u >> 16);
+                        }
+                    } else {
+                        constexpr int NW = (NV * B + 31) / 32;
+                        const int bsh = b0 & 31;
+                        uint32_t q[NW + 1];
+#pragma unroll
+                        for (int i = 0; i < NW; ++i) q[i] = (w0 + i < B) ? wh[32 * i] : 0u;
+                        q[NW] = 0u;
+#pragma unroll
+                        for (int j = 0; j < NV / 4; ++j) {
+                            const int bit = bsh + 4 * j * B;
+                            const uint32_t v = extract_bits(q, bit);
+                            const int a = (int) (v << (32 - B)) >> (32 - B);
+                            const int b = (int) (v << (32 - 2 * B)) >> (32 - B);
+                            const int c = (int) (v << (32 - 3 * B)) >> (32 - B);
+                            const int d = (int) (v << (32 - 4 * B)) >> (32 - B);
+                            wv[j] = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((d & 0xff) << 24);
+                        }
                     }
                 }
 #pragma unroll
                 for (int j = 0; j < NV / 4; ++j) ws[(dp * NV / 4 + j) * WL + dr] = wv[j];
-                if (dp == 0) sw[dr] = sc;
             }
             __syncthreads();
             int is[RT][8];
@@ -437,7 +630,7 @@ __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, c
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int t = tt * 8 + j;
-            if (t < T) y[(size_t) t * ldy + row] = ACT == kActReluSq ? crelu2(acc[i][j]) : acc[i][j];
+            if (t < Tn) y[(size_t) t * ldy + row] = ACT == kActReluSq ? crelu2(acc[i][j]) : acc[i][j];
         }
     }
 }
@@ -550,23 +743,21 @@ __global__ void __launch_bounds__(256) k_gemm8w(const uint32_t* __restrict__ W, 
 template <int B, int ACT>
 inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
-    // 128 rows per block when that still gives two blocks per SM (28 SMs), else 64.  (Splitting the columns of the
-    // small matrices over more blocks, with atomic adds, was slower.)
     const int rb = groups >= 4 * 56 ? 4 : 2, blocks = (groups + rb - 1) / rb, nsb = cols / 64;
-    const dim3 grid(blocks, 1);
     static const bool g8 = getenv("NC_GEMM8") ? atoi(getenv("NC_GEMM8")) != 0 : true;
     if (g8 && B <= 8) {
         constexpr int BB = B <= 8 ? B : 8;
         static const int rb8 = getenv("NC_GEMM8_RB") ? atoi(getenv("NC_GEMM8_RB")) : 2;   // 2 or 4: rows per block / 32
         static const bool pre = getenv("NC_GEMM8_PRE") ? atoi(getenv("NC_GEMM8_PRE")) != 0 : true;
         const int r = rb8 == 4 ? 4 : 2;
-        const dim3 g((groups + r - 1) / r, 1);
+        const int ty = (T + 127) / 128;
+        const dim3 g((groups + r - 1) / r, ty);
         Gemm8Scratch& sc = gemm8_scratch();
         if (pre && sc.q && (size_t) T * cols <= sc.cap) {
             const int nw = T * (cols / 32);
             k_qx<<<(nw + 7) / 8, 256, 0, st>>>(x, ldx, cols, sc.q, sc.d, T);
-            static const bool k64 = getenv("NC_GEMM8_K64") ? atoi(getenv("NC_GEMM8_K64")) != 0 : false;   // measured slower (fewer blocks per SM)
-            if (k64 && r == 2) { k_gemm8w<BB, ACT, 2><<<g, 256, 0, st>>>(W, y, ldy, rows, nsb, T, sc.q, sc.d); return; }
+            static const bool k64 = getenv("NC_GEMM8_K64") ? atoi(getenv("NC_GEMM8_K64")) != 0 : false;
+            if (k64 && r == 2 && ty == 1) { k_gemm8w<BB, ACT, 2><<<dim3(g.x, 1), 256, 0, st>>>(W, y, ldy, rows, nsb, T, sc.q, sc.d); return; }
             if (r == 2) k_gemm8<BB, ACT, 2, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
             else k_gemm8<BB, ACT, 4, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
         } else {
@@ -575,8 +766,12 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
         }
         return;
     }
-    if (rb == 2) k_gemm<B, ACT, 2><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
-    else k_gemm<B, ACT, 4><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+    for (int t0 = 0; t0 < T; t0 += 128) {
+        const int n = T - t0 < 128 ? T - t0 : 128;
+        const dim3 grid(blocks, 1);
+        if (rb == 2) k_gemm<B, ACT, 2><<<grid, 256, 0, st>>>(W, x + (size_t) t0 * ldx, ldx, y + (size_t) t0 * ldy, ldy, rows, nsb, n);
+        else k_gemm<B, ACT, 4><<<grid, 256, 0, st>>>(W, x + (size_t) t0 * ldx, ldx, y + (size_t) t0 * ldy, ldy, rows, nsb, n);
+    }
 }
 template <int B, int T, int ACT, bool SH>
 inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
@@ -599,6 +794,14 @@ template <int B, int T, int ACT>
 inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     static const int v = getenv("NC_GV1") ? 1 : 2;
     if (v == 2) {
+        // NC_GVQ: int8-x dp4a GEMV on short prompt windows (T >= 4: -20%..-30%); decode (T <= 3) keeps exact FP32 x
+        // to preserve MTP draft acceptance and 4-bit head accuracy.
+        static const int gvq = getenv("NC_GVQ") ? atoi(getenv("NC_GVQ")) : 1;
+        if constexpr (B <= 8) {
+            const bool want = gvq == 2 || (gvq == 1 && T >= 4 && cols <= 4096);
+            const size_t xbytes = (size_t) T * (cols + (cols / 32) * (B == 5 || B == 6 ? 8 : 4));
+            if (want && xbytes <= 49152) { gemv2q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
+        }
         static const bool v3 = !getenv("NC_GV3_OFF");
         // NC_GV_SHMAX (floats): above it x stays in global memory (staging 32 KB per block left 3 blocks per SM)
         static const int shmax = getenv("NC_GV_SHMAX") ? atoi(getenv("NC_GV_SHMAX")) : 12288;
@@ -628,14 +831,10 @@ inline void gemv(int B, int act, const uint32_t* W, const float* x, int ldx, flo
     // windows past 16 rows (long prompts): one launch, chunks of 16 rows on the grid's y (the weights read once per chunk;
     // the last chunk's extra rows use the buffers' spare rows)
     static const bool gemm = !getenv("NC_GEMM_OFF");
-    if (T > 16 && gemm) {   // long windows: the tiled GEMM, 128 rows at a time
-        for (int t0 = 0; t0 < T; t0 += 128) {
-            const int n = T - t0 < 128 ? T - t0 : 128;
-            const float* xx = x + (size_t) t0 * ldx; float* yy = y + (size_t) t0 * ldy;
-#define NC_GCASE(b) case b: act ? gemm_launch<b, 1>(W, xx, ldx, yy, ldy, rows, cols, n, st) : gemm_launch<b, 0>(W, xx, ldx, yy, ldy, rows, cols, n, st); break;
-            switch (B) { NC_GCASE(4) NC_GCASE(5) NC_GCASE(6) NC_GCASE(8) default: NC_GCASE(16) }
+    if (T > 16 && gemm) {   // long windows: single 2D-grid tiled GEMM launch over all T rows (128 rows per blockIdx.y)
+#define NC_GCASE(b) case b: act ? gemm_launch<b, 1>(W, x, ldx, y, ldy, rows, cols, T, st) : gemm_launch<b, 0>(W, x, ldx, y, ldy, rows, cols, T, st); break;
+        switch (B) { NC_GCASE(4) NC_GCASE(5) NC_GCASE(6) NC_GCASE(8) default: NC_GCASE(16) }
 #undef NC_GCASE
-        }
         return;
     }
     int nc = 1;   // (chunks of 32 rows spill registers: 2x slower)
