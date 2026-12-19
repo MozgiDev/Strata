@@ -286,6 +286,133 @@ __global__ void __launch_bounds__(256) k_gemm(const uint32_t* __restrict__ W, co
         }
     }
 }
+/// NC_GEMM8: the same tiles in integers.  Per half-superblock (32 columns): x is quantized per token to int8 (absmax /
+/// 127), the weights' B-bit codes (B <= 8) are int8 as they are, dp4a sums 4 products at a time; each 32-column block
+/// adds its integer sums times both scales.  64 or 128 rows x 128 tokens per block, like k_gemm.
+template <int B> __device__ __forceinline__ int nc_ival(const uint32_t* w, int i) {
+    const int bit = i * B, k = bit >> 5, sh = bit & 31;
+    if (B == 8) return (int) (signed char) (w[k] >> sh);
+    if (sh + B <= 32) return (int) (w[k] << (32 - B - sh)) >> (32 - B);
+    return (int) ((w[k] >> sh | w[k + 1] << (32 - sh)) << (32 - B)) >> (32 - B);
+}
+template <int B, int ACT, int RB>
+__global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y,
+                                                int ldy, int rows, int nsb, int T) {
+    constexpr int BR = RB * 32, RT = BR / 16, WL = BR + 4, XL = 132, NV = BR / 8;
+    __shared__ int4 ws4[8 * WL / 4];   // [word k 0..7][row]: 4 int8 codes of columns 4k..4k+3
+    __shared__ int4 xs4[8 * XL / 4];   // [word k][token]
+    __shared__ __align__(16) float sw[BR];
+    __shared__ __align__(16) float dx[128];
+    int* ws = (int*) ws4;
+    int* xs = (int*) xs4;
+    const int tid = threadIdx.x, tr = tid & 15, tt = tid >> 4;
+    const int groups = (rows + 31) / 32, g0 = blockIdx.x * RB;
+    float acc[RT][8];
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+    const int dr = tid % BR, dp = tid / BR, dg = g0 + (dr >> 5), dl = dr & 31;
+    const bool dok = dg < groups;
+    const uint32_t* wg = W + (size_t) (dok ? dg : 0) * nsb * sb_words(B) * 32 + dl;
+    for (int sb = 0; sb < nsb; ++sb) {
+        for (int h = 0; h < 2; ++h) {
+            __syncthreads();
+            {   // x: token t = tid / 2, 16 columns each; the pair shares one scale
+                const int t = tid >> 1, c0 = (tid & 1) * 16;
+                float v[16];
+                if (t < T) {
+                    const float4* p = (const float4*) (x + (size_t) t * ldx + sb * 64 + h * 32 + c0);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) { const float4 f = p[q]; v[4 * q] = f.x; v[4 * q + 1] = f.y; v[4 * q + 2] = f.z; v[4 * q + 3] = f.w; }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) v[q] = 0.f;
+                }
+                float m = 0.f;
+#pragma unroll
+                for (int q = 0; q < 16; ++q) m = fmaxf(m, fabsf(v[q]));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                const float id = m > 0.f ? 127.f / m : 0.f;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int a = __float2int_rn(v[4 * q] * id), b = __float2int_rn(v[4 * q + 1] * id), c = __float2int_rn(v[4 * q + 2] * id), d = __float2int_rn(v[4 * q + 3] * id);
+                    xs[((tid & 1) * 4 + q) * XL + t] = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((d & 0xff) << 24);
+                }
+                if ((tid & 1) == 0) dx[t] = m / 127.f;
+            }
+            {   // w: row dr, columns dp * NV .. + NV - 1 of the half, as int8 words
+                int wv[NV / 4];
+                float sc = 0.f;
+                if (!dok) {
+#pragma unroll
+                    for (int j = 0; j < NV / 4; ++j) wv[j] = 0;
+                } else {
+                    const uint32_t* w = wg + (size_t) sb * sb_words(B) * 32;
+                    const uint32_t s2 = w[0];
+                    sc = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff))) * (1.f / kScaleMul);
+                    uint32_t q[B + 1];
+#pragma unroll
+                    for (int i = 0; i < B; ++i) q[i] = w[32 * (1 + h * B + i)];
+                    q[B] = 0;
+#pragma unroll
+                    for (int j = 0; j < NV / 4; ++j) {
+                        const int c = dp * NV + 4 * j;
+                        wv[j] = (nc_ival<B>(q, c) & 0xff) | ((nc_ival<B>(q, c + 1) & 0xff) << 8) | ((nc_ival<B>(q, c + 2) & 0xff) << 16) | ((nc_ival<B>(q, c + 3) & 0xff) << 24);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NV / 4; ++j) ws[(dp * NV / 4 + j) * WL + dr] = wv[j];
+                if (dp == 0) sw[dr] = sc;
+            }
+            __syncthreads();
+            int is[RT][8];
+#pragma unroll
+            for (int i = 0; i < RT; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) is[i][j] = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int av[RT];
+#pragma unroll
+                for (int i = 0; i < RT; i += 4) {
+                    const int4 a = *(const int4*) (ws + k * WL + i * 16 + tr * 4);
+                    av[i] = a.x; av[i + 1] = a.y; av[i + 2] = a.z; av[i + 3] = a.w;
+                }
+                const int4 b0 = *(const int4*) (xs + k * XL + tt * 8), b1 = *(const int4*) (xs + k * XL + tt * 8 + 4);
+                const int bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+                for (int i = 0; i < RT; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) is[i][j] = __dp4a(av[i], bv[j], is[i][j]);
+            }
+            float sv[RT], dv[8];
+#pragma unroll
+            for (int i = 0; i < RT; i += 4) {
+                const float4 a = *(const float4*) (sw + i * 16 + tr * 4);
+                sv[i] = a.x; sv[i + 1] = a.y; sv[i + 2] = a.z; sv[i + 3] = a.w;
+            }
+            {
+                const float4 a = *(const float4*) (dx + tt * 8), b = *(const float4*) (dx + tt * 8 + 4);
+                dv[0] = a.x; dv[1] = a.y; dv[2] = a.z; dv[3] = a.w; dv[4] = b.x; dv[5] = b.y; dv[6] = b.z; dv[7] = b.w;
+            }
+#pragma unroll
+            for (int i = 0; i < RT; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf((float) is[i][j], sv[i] * dv[j], acc[i][j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RT; ++i) {
+        const int row = g0 * 32 + (i & ~3) * 16 + tr * 4 + (i & 3);
+        if (row >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int t = tt * 8 + j;
+            if (t < T) y[(size_t) t * ldy + row] = ACT == kActReluSq ? crelu2(acc[i][j]) : acc[i][j];
+        }
+    }
+}
 template <int B, int ACT>
 inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
@@ -293,6 +420,15 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
     // small matrices over more blocks, with atomic adds, was slower.)
     const int rb = groups >= 4 * 56 ? 4 : 2, blocks = (groups + rb - 1) / rb, nsb = cols / 64;
     const dim3 grid(blocks, 1);
+    static const bool g8 = getenv("NC_GEMM8") ? atoi(getenv("NC_GEMM8")) != 0 : true;
+    if (g8 && B <= 8) {
+        static const int rb8 = getenv("NC_GEMM8_RB") ? atoi(getenv("NC_GEMM8_RB")) : 2;   // 2 or 4: rows per block / 32 (0: as k_gemm)
+        if (rb8 == 2 && rb != 2) { k_gemm8<(B <= 8 ? B : 8), ACT, 2><<<dim3((groups + 1) / 2, 1), 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T); return; }
+        if (rb8 == 4 && rb != 4) { k_gemm8<(B <= 8 ? B : 8), ACT, 4><<<dim3((groups + 3) / 4, 1), 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T); return; }
+        if (rb == 2) k_gemm8<(B <= 8 ? B : 8), ACT, 2><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+        else k_gemm8<(B <= 8 ? B : 8), ACT, 4><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
+        return;
+    }
     if (rb == 2) k_gemm<B, ACT, 2><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
     else k_gemm<B, ACT, 4><<<grid, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T);
 }
