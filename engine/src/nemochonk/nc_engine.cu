@@ -776,9 +776,14 @@ struct Engine {
     }
     /// After the last MoE layer of a step, while the card computes the head: the best candidates replace the least used
     /// resident experts of their layer that this step did not use.  The copies share PCIe with nothing then.
+    static bool env_xl() { static const bool x = env_int("NC_XL", 1) != 0; return x; }
     void flush(int budget = -1) {
         if (budget < 0) budget = dyn_up;
-        for (auto& c : pend) c.first = score[(size_t) c.second];
+        static const int xfirst = env_int("NC_XL_FIRST", 1);   // the candidates of the layers where the card waits go first
+        for (auto& c : pend) {
+            const int L = c.second / kExperts;
+            c.first = score[(size_t) c.second] + (xfirst && env_xl() && lay_cwait[L] > 15.f ? 1e6f : 0.f);
+        }
         std::sort(pend.begin(), pend.end(), [](auto& a, auto& b) { return a.first > b.first; });
         static const bool nocopy = env_int("NC_NOCOPY", 0) != 0;   // timing test only: wrong results
         // NC_XL: a layer whose host time passes NC_XL_W us may take the slot of a less used expert of a layer whose host
@@ -786,6 +791,7 @@ struct Engine {
         static const int xl = env_int("NC_XL", 1);
         static const float xw = (float) env_int("NC_XL_W", 300), xm = (float) env_int("NC_XL_MARGIN", 80);
         static const int xmin = env_int("NC_XL_MIN", 16), xcw = env_int("NC_XL_CW", 15);
+        static const float xlam = (float) env_int("NC_XL_LAMBDA", 100) / 100.f;
         int dmin[32], dres[32];
         auto donor_scan = [&](int L) {
             const float* sc = score.data() + (size_t) L * kExperts; const int16_t* hs = hslot + (size_t) L * kExperts;
@@ -819,11 +825,12 @@ struct Engine {
                         const float s = score[(size_t) L * kExperts + dmin[L]];
                         if (dl < 0 || s < score[(size_t) dl * kExperts + dmin[dl]]) dl = L;
                     }
-                    if (dl >= 0 && v >= 0 && score[(size_t) dl * kExperts + dmin[dl]] >= sc[v]) dl = -1;
+                    // a donor's expert costs nothing on the host while its layer keeps slack: its score counts NC_XL_LAMBDA %
+                    if (dl >= 0 && v >= 0 && xlam * score[(size_t) dl * kExperts + dmin[dl]] >= sc[v]) dl = -1;
                 }
                 if (dl >= 0) {
                     const int dv = dmin[dl];
-                    if (score[(size_t) dl * kExperts + dv] >= sc[e]) continue;
+                    if (xlam * score[(size_t) dl * kExperts + dv] >= sc[e]) continue;
                     int16_t* dh = hslot + (size_t) dl * kExperts;
                     sl = dh[dv]; dh[dv] = -1;
                     set_tab(dl * kExperts + dv, -1);
@@ -949,7 +956,7 @@ struct Engine {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 128); bool srv = false;
+    std::string dir, ids, dump, dump_mtp, pgen, pfol; int n = 64, ctx = 4096, win = env_int("NC_WIN", 256); bool srv = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto v = [&] { if (i + 1 >= argc) die("missing value"); return std::string(argv[++i]); };
@@ -1076,7 +1083,7 @@ int main(int argc, char** argv) {
         const double st = (double) std::max<int64_t>(1, E.n_steps);
         for (int m = 0; m < E.n_moe; ++m) {
             int held = 0; for (int e = 0; e < kExperts; ++e) held += E.hslot[(size_t) m * kExperts + e] >= 0;
-            fprintf(stderr, "layer %2d: %3d slots, %5.2f host experts, host %6.1f us, waited %6.1f us per step\n", m, held, E.lay_jobs[m] / st, 1000 * E.lay_ms[m] / st, 1000 * E.lay_wait[m] / st);
+            fprintf(stderr, "layer %2d: %3d slots, %5.2f host experts, host %6.1f us, waited %6.1f us per step; card window %6.1f us, card waited %6.1f us\n", m, held, E.lay_jobs[m] / st, 1000 * E.lay_ms[m] / st, 1000 * E.lay_wait[m] / st, E.lay_win[m], E.lay_cwait[m]);
         }
     }
     if (E.tl_cnt) fprintf(stderr, "timeline over %d steps: the card waited for the host %.0f us per step; first router to last MoE end %.0f us\n", E.tl_cnt, E.tl_sum[0] / E.tl_cnt, E.tl_sum[1] / E.tl_cnt);

@@ -346,10 +346,14 @@ inline void gemv(int B, int act, const uint32_t* W, const float* x, int ldx, flo
     // windows past 16 rows (long prompts): one launch, chunks of 16 rows on the grid's y (the weights read once per chunk;
     // the last chunk's extra rows use the buffers' spare rows)
     static const bool gemm = !getenv("NC_GEMM_OFF");
-    if (T > 16 && T <= 128 && gemm) {   // long windows: the tiled GEMM
-#define NC_GCASE(b) case b: act ? gemm_launch<b, 1>(W, x, ldx, y, ldy, rows, cols, T, st) : gemm_launch<b, 0>(W, x, ldx, y, ldy, rows, cols, T, st); break;
-        switch (B) { NC_GCASE(4) NC_GCASE(5) NC_GCASE(6) NC_GCASE(8) default: NC_GCASE(16) }
+    if (T > 16 && gemm) {   // long windows: the tiled GEMM, 128 rows at a time
+        for (int t0 = 0; t0 < T; t0 += 128) {
+            const int n = T - t0 < 128 ? T - t0 : 128;
+            const float* xx = x + (size_t) t0 * ldx; float* yy = y + (size_t) t0 * ldy;
+#define NC_GCASE(b) case b: act ? gemm_launch<b, 1>(W, xx, ldx, yy, ldy, rows, cols, n, st) : gemm_launch<b, 0>(W, xx, ldx, yy, ldy, rows, cols, n, st); break;
+            switch (B) { NC_GCASE(4) NC_GCASE(5) NC_GCASE(6) NC_GCASE(8) default: NC_GCASE(16) }
 #undef NC_GCASE
+        }
         return;
     }
     int nc = 1;   // (chunks of 32 rows spill registers: 2x slower)

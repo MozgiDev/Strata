@@ -813,8 +813,8 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
 #endif
     __threadfence_system();
     __syncthreads();
+    if (id == 0 && t == 0) { tl_mark(0); unsigned long long g; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g)); H->t_route = g; __threadfence_system(); }
     if (id == 0 && sig) H->seq[t] = C->seq;
-    if (id == 0 && t == 0) { tl_mark(0); unsigned long long g; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g)); H->t_route = g; }
 }
 /// Top kPred experts by routing key (sigmoid + bias) for each token, then the signal.  128 threads per token.
 __global__ void k_pred(const float* __restrict__ rt, const float* __restrict__ bias, HostPred* P, const Ctl* C, int T) {

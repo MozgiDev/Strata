@@ -9,9 +9,9 @@
 
 namespace nemochonk {
 
-constexpr int kLat = 768, kHid = 4096, kExperts = 512, kTopK = 10, kMaxT = 128;
+constexpr int kLat = 768, kHid = 4096, kExperts = 512, kTopK = 10, kMaxT = 256;
 constexpr int kJobT = 16;  // tokens per host job (computed 4 at a time on the same rows): more tokens of the window get several jobs
-constexpr int kMaxJobs = 640;   // per MoE layer: at most 512 experts + 1280 / 16 splits
+constexpr int kMaxJobs = kExperts + kMaxT * kTopK / kJobT;   // per MoE layer: every expert, plus one more job per kJobT tokens
 constexpr size_t kW1Codes = (size_t) kHid * kLat / 2, kW1Scales = (size_t) kHid * kLat / 32;
 constexpr size_t kRec = 2 * (kW1Codes + kW1Scales);   // 3 342 336
 static_assert(kRec == 3342336);
