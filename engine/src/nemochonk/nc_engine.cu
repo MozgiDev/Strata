@@ -144,6 +144,7 @@ struct Engine {
     HostPred* HP = nullptr; float* rt2 = nullptr; int pred = 0, pf_n = 0; double t_pf = 0; std::vector<int> moe_block;   // NC_PRED
     int64_t pr_miss = 0, pr_hit10 = 0, pr_hit16 = 0, pr_out = 0, pr_n = 0;
     float *hemb, *hlogits; unsigned long long* hbest;
+    bool head2 = false; float head2_margin = 1.5f; int8_t* hhead = nullptr; float* hhead_s = nullptr; float* hhid = nullptr; int hbest2[kHeadRows] = {};
     uint8_t* experts = nullptr; bool pinned = false; size_t reg_end = 0;   // experts below reg_end are page-locked
     uint8_t* stage = nullptr; int n_stage = 0;
     float lay_ema[32] = {}, lay_win[32] = {}, lay_cwait[32] = {}; unsigned long long lay_troute[32] = {};                 // host time per MoE layer and step (us), averaged: NC_XL takes slots from the layers with time to spare
@@ -246,7 +247,39 @@ struct Engine {
                 l.w1 = mat({p + "ffn.ffn.w1.weight"}, Bs); l.w2 = mat({p + "ffn.ffn.w2.weight"}, Bs);
             }
         }
-        head = mat({"output.weight"}, Bh);
+        head2 = env_int("NC_HEAD2", 1) != 0;
+        if (!head2) head = mat({"output.weight"}, Bh);
+        else {
+            // NC_HEAD2: an approximate head on the card (NC_HEAD2_B bits) lists the candidates within a margin, the host
+            // computes their exact logits from an int8 copy (one scale per row)
+            const auto a = pk.bf16("output.weight");
+            const Entry& x = pk.at("output.weight");
+            head.B = env_int("NC_HEAD2_B", 4); head.r = (int) x.r; head.c = (int) x.c;
+            const size_t b = mat_bytes(head.B, head.r, head.c);
+            std::vector<uint32_t> q(b / 4);
+            quantize_bf16(a.data(), head.r, head.c, head.B, q.data(), 12);
+            head.w = dev<uint32_t>(b / 4, false);
+            CK(cudaMemcpy(head.w, q.data(), b, cudaMemcpyHostToDevice));
+            dense_bytes += b;
+            hhead = (int8_t*) _aligned_malloc((size_t) head.r * head.c, 64); hhead_s = new float[(size_t) head.r * (head.c / 32)];
+            std::vector<std::thread> th;
+            const int nt = 6;
+            for (int k = 0; k < nt; ++k) th.emplace_back([&, k] {
+                for (int r = k; r < head.r; r += nt) {
+                    const uint16_t* row = a.data() + (size_t) r * head.c;
+                    for (int g = 0; g < head.c / 32; ++g) {   // one scale per 32 values, as the card's formats
+                        float f[32], m = 0.f;
+                        for (int c = 0; c < 32; ++c) { const uint32_t u = (uint32_t) row[g * 32 + c] << 16; memcpy(&f[c], &u, 4); m = std::max(m, std::fabs(f[c])); }
+                        const float inv = m > 0.f ? 127.f / m : 0.f;
+                        for (int c = 0; c < 32; ++c) hhead[(size_t) r * head.c + g * 32 + c] = (int8_t) std::lrint(f[c] * inv);
+                        hhead_s[(size_t) r * (head.c / 32) + g] = m / 127.f;
+                    }
+                }
+            });
+            for (auto& t : th) t.join();
+            head2_margin = (float) env_int("NC_HEAD2_MARGIN", 150) / 100.f;
+            fprintf(stderr, "head: %d bits on the card, exact logits of the candidates (margin %.2f) from an int8 copy on the host\n", head.B, head2_margin);
+        }
         // the MTP draft's own head: the first NC_DRAFT_VOCAB tokens (tekken numbers them by rank), NC_B_DRAFT bits
         draft_v = env_int("NC_DRAFT_VOCAB", 65536);
         draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); mtp_in = mat({"mtp_linear.weight"}, Ba);
@@ -276,7 +309,7 @@ struct Engine {
         pf_n = std::min(kPred, env_int("NC_PF", 0));
         pred = env_int("NC_PRED", 0) || pf_n > 0;
         if (pred) { HP = pin<HostPred>((size_t) n_moe); rt2 = dev<float>(T * 1280); }
-        hemb = pin<float>(T * kDim); hlogits = pin<float>((size_t) kHeadRows * 262144); hbest = pin<unsigned long long>(kHeadRows);
+        hemb = pin<float>(T * kDim); hlogits = pin<float>((size_t) kHeadRows * 262144); hbest = pin<unsigned long long>(kHeadRows); hhid = pin<float>((size_t) kHeadRows * kDim);
         fprintf(stderr, "dense weights %.2f GiB in VRAM (%.1f s)\n", dense_bytes / 1073741824.0, ms_since(t0) / 1e3);
         ex.join();
         fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
@@ -636,7 +669,8 @@ struct Engine {
         k_zero64<<<1, 32, 0, st>>>(best, kHeadRows);
         P(20);
         k_argmax<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best);
-        k_cand<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best, C, draft ? cand_cnt_d : cand_cnt, draft ? HCd : HC);
+        k_cand<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best, C, draft ? cand_cnt_d : cand_cnt, draft ? HCd : HC, draft || !head2 ? 0.f : head2_margin);
+        if (head2 && !draft) k_hidput<<<1, 1024, 0, st>>>(x, hhid, T);
         k_cand_n<<<1, 32, 0, st>>>(draft ? cand_cnt_d : cand_cnt, draft ? HCd : HC, T);
         k_put64<<<1, 32, 0, st>>>(best, hbest, T);
         P(21);
@@ -891,6 +925,7 @@ struct Engine {
     bool tl_on = false; std::vector<std::pair<int, Clock::time_point>> tl_host;
     void step(const int* tok, int T) {
         const auto s0 = Clock::now();
+        draft_last = false;
         static const int tl_at = env_int("NC_TL", 0);   // timing test: the card's and the host's times in step NC_TL of the decode
         static const int tl_every = env_int("NC_TL_EVERY", 0);   // the same, every k-th step, summed (printed at the end)
         tl_on = (tl_at > 0 && n_steps == tl_at) || (tl_every > 0 && n_steps > 50 && n_steps % tl_every == 0);
@@ -940,6 +975,7 @@ struct Engine {
             t_flush += ms_since(f0);
         }
         finish(); prof_collect();
+        if (head2 && !nohead) exact_head(T > kHeadRows ? 1 : T);
         if (tl_on) {
             unsigned long long g[4096][2]; int gn = 0;
             CK(cudaMemcpyFromSymbol(&gn, g_tl_n, 4)); CK(cudaMemcpyFromSymbol(g, g_tl, sizeof g));
@@ -973,6 +1009,7 @@ struct Engine {
     }
     void mtp_step(const int* tok_next, int T) {
         const auto m0 = Clock::now();
+        draft_last = true;
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->commit = 0;
         head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok_next, T);
@@ -981,7 +1018,46 @@ struct Engine {
         finish();
         t_mtp += ms_since(m0);
     }
-    int best_of(int t) const { return (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
+    bool draft_last = false;   // the last head was the MTP draft head (its best stays the card's)
+    int best_of(int t) const { return head2 && !draft_last ? hbest2[t - head_off] : (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
+    /// NC_HEAD2: the candidates' exact logits (int8 rows x the head's input), into HC; the exact best per row
+    void exact_head(int rows) {
+        for (int r = 0; r < rows; ++r) {
+            const int n = std::min(HC->n[r], kCand);
+            const float* hv = hhid + (size_t) r * kDim;
+            float bv = -INFINITY; int bi = 0;
+            for (int i = 0; i < n; ++i) {
+                const int id = HC->id[r][i];
+                const int8_t* w = hhead + (size_t) id * kDim;
+                const float* gs = hhead_s + (size_t) id * (kDim / 32);
+                __m512 acc = _mm512_setzero_ps();
+                for (int d = 0; d < kDim; d += 32) {
+                    const __m512 sc = _mm512_set1_ps(gs[d / 32]);
+                    const __m512 w0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (w + d)))), sc);
+                    const __m512 w1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (w + d + 16)))), sc);
+                    acc = _mm512_fmadd_ps(w0, _mm512_loadu_ps(hv + d), acc);
+                    acc = _mm512_fmadd_ps(w1, _mm512_loadu_ps(hv + d + 16), acc);
+                }
+                const float v = _mm512_reduce_add_ps(acc);
+                HC->lg[r][i] = v;
+                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+            }
+            hbest2[r] = bi;
+            static const bool chk = env_int("NC_HEAD2_CHECK", 0) != 0;   // test: the best over the whole vocabulary
+            if (chk) {
+                float fb = -INFINITY; int fi = 0;
+                for (int id = 0; id < head.r; ++id) {
+                    const int8_t* w = hhead + (size_t) id * kDim; const float* gs = hhead_s + (size_t) id * (kDim / 32);
+                    float v = 0.f;
+                    for (int d = 0; d < kDim; ++d) v += (float) w[d] * gs[d / 32] * hv[d];
+                    if (v > fb) { fb = v; fi = id; }
+                }
+                ++chk_n; chk_bad += fi != bi;
+                if (fi != bi && chk_bad <= 5) fprintf(stderr, "head2 check: row %d candidates %d, best %d (%.3f) but full best %d (%.3f)\n", r, n, bi, bv, fi, fb);
+            }
+        }
+    }
+    int chk_n = 0, chk_bad = 0;
 };
 
 
@@ -1027,6 +1103,11 @@ int main(int argc, char** argv) {
         E.step(tok.data() + i, T);
         E.commit = false;
         if (df) { CK(cudaMemcpy(E.hlogits, E.logits, (size_t) T * 262144 * 4, cudaMemcpyDeviceToHost)); fwrite(E.hlogits, 4, (size_t) T * 262144, df); }
+        if (df && getenv("NC_DUMP_BEST")) {   // test: each row's best token as the engine picks it (NC_HEAD2: the exact one)
+            static FILE* bfp = fopen(getenv("NC_DUMP_BEST"), "w");
+            for (int t = 0; t < T; ++t) fprintf(bfp, "%d\n", E.best_of(t));
+            fflush(bfp);
+        }
         nx = E.best_of(T - 1);
         static const int mtail = env_int("NC_MTP_TAIL", 4096);
         if (!mf && env_int("NC_MTP", 0) && mtail > 0 && i + (size_t) T + (size_t) mtail < tok.size()) E.mtp_skip(T);

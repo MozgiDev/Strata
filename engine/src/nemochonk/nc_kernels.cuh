@@ -1787,10 +1787,10 @@ struct HostCand {
     float lg[kHeadRows][kCand];
 };
 __global__ void k_cand(const float* __restrict__ y, int ldy, int V, const unsigned long long* __restrict__ best, const Ctl* C, int* __restrict__ cnt,
-                       HostCand* H) {
+                       HostCand* H, float margin = 0.f) {
     const int nb = V / 8192, t = blockIdx.x / nb, b = blockIdx.x % nb;
     const uint32_t k = (uint32_t) (best[t] >> 32);
-    const float mx = __uint_as_float(k & 0x80000000u ? k & 0x7fffffffu : ~k), thr = mx + C->lthr;
+    const float mx = __uint_as_float(k & 0x80000000u ? k & 0x7fffffffu : ~k), thr = mx + C->lthr - margin;
     for (int i = threadIdx.x; i < 8192; i += 256) {
         const float v = y[(size_t) t * ldy + b * 8192 + i];
         if (v >= thr) {
@@ -1798,6 +1798,11 @@ __global__ void k_cand(const float* __restrict__ y, int ldy, int V, const unsign
             if (j < kCand) { H->id[t][j] = b * 8192 + i; H->lg[t][j] = v; }
         }
     }
+}
+/// NC_HEAD2: the rows the head read, for the host's exact logits.
+__global__ void k_hidput(const float* __restrict__ x, float* __restrict__ h, int T) {
+    for (int i = threadIdx.x; i < T * kDim; i += blockDim.x) h[i] = x[i];
+    __threadfence_system();
 }
 __global__ void k_cand_n(int* cnt, HostCand* H, int T) {
     if (threadIdx.x < T) { H->n[threadIdx.x] = cnt[threadIdx.x]; cnt[threadIdx.x] = 0; }

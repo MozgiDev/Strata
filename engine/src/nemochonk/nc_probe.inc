@@ -84,6 +84,7 @@ int probe_follow(Engine& E, const std::string& file, int win) {
                     double se = 0;
                     for (int v = 0; v < 262144; ++v) se += std::exp((double) (y[v] - mx));
                     const double lse = mx + std::log(se), lpf = y[ids[q]] - lse, lpo = mx - lse;
+                    if (E.head2) am = E.best_of(t);   // the exact best (the card's logits are the approximate head's)
                     ++n; same += am == ids[q]; slp += lpf; sgap += lpo - lpf;
                 }
             }
