@@ -49,28 +49,39 @@ struct Lines {
 };
 
 /// The token for row t: the best one at temperature 0, else a draw among the candidates the card listed.
-int pick(Engine& E, int t, const Sampling& sp, std::mt19937_64& rng) {
-    if (sp.temp <= 0.f) return E.best_of(t);
-    const int r = t - E.head_off;
-    const int n = std::min(E.HC->n[r], kCand);
-    if (n <= 1) return E.best_of(t);
-    std::vector<std::pair<float, int>> c((size_t) n);
+/// The sampling distribution of row r of a candidate list: temperature, min_p, top_k, top_p, normalized.
+/// Empty when the list has at most one entry (the caller then takes the row's best).
+std::vector<std::pair<int, double>> dist_of(const HostCand* H, int r, const Sampling& sp) {
+    std::vector<std::pair<int, double>> c;
+    const int n = std::min(H->n[r], kCand);
+    if (n <= 1) return c;
+    c.resize((size_t) n);
     float mx = -INFINITY;
-    for (int i = 0; i < n; ++i) { c[(size_t) i] = {E.HC->lg[r][i], E.HC->id[r][i]}; mx = std::max(mx, c[(size_t) i].first); }
-    for (auto& x : c) x.first = std::exp((x.first - mx) / sp.temp);
-    std::sort(c.begin(), c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (int i = 0; i < n; ++i) mx = std::max(mx, H->lg[r][i]);
+    for (int i = 0; i < n; ++i) c[(size_t) i] = {H->id[r][i], std::exp((double) (H->lg[r][i] - mx) / sp.temp)};
+    std::sort(c.begin(), c.end(), [](auto& a, auto& b) { return a.second > b.second; });
     size_t keep = c.size();
-    if (sp.min_p > 0.f) while (keep > 1 && c[keep - 1].first < sp.min_p * c[0].first) --keep;
+    if (sp.min_p > 0.f) while (keep > 1 && c[keep - 1].second < sp.min_p * c[0].second) --keep;
     if (sp.top_k > 0) keep = std::min(keep, (size_t) sp.top_k);
     double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += c[i].first;
+    for (size_t i = 0; i < keep; ++i) tot += c[i].second;
     if (sp.top_p < 1.f) {
         double cum = 0;
-        for (size_t i = 0; i < keep; ++i) { cum += c[i].first; if (cum >= sp.top_p * tot) { keep = i + 1; tot = cum; break; } }
+        for (size_t i = 0; i < keep; ++i) { cum += c[i].second; if (cum >= sp.top_p * tot) { keep = i + 1; tot = cum; break; } }
     }
-    double u = std::uniform_real_distribution<double>(0.0, tot)(rng);
-    for (size_t i = 0; i < keep; ++i) { u -= c[i].first; if (u <= 0) return c[i].second; }
-    return c[keep - 1].second;
+    c.resize(keep);
+    for (auto& x : c) x.second /= tot;
+    return c;
+}
+int draw(const std::vector<std::pair<int, double>>& c, std::mt19937_64& rng) {
+    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    for (auto& x : c) { u -= x.second; if (u <= 0) return x.first; }
+    return c.back().first;
+}
+int pick(Engine& E, int t, const Sampling& sp, std::mt19937_64& rng) {
+    if (sp.temp <= 0.f) return E.best_of(t);
+    const auto c = dist_of(E.HC, t - E.head_off, sp);
+    return c.empty() ? E.best_of(t) : draw(c, rng);
 }
 
 /// The recurrent states (GDP state and ring of the 32 linear layers) after a prompt.  The attention caches need no copy:
@@ -158,6 +169,18 @@ int serve(Engine& E, int win) {
         E.kv_fit((long long) ids.size(), true);   // a new or shorter conversation gives the keys' spare slots back
         seq = ids;
         int nx = -1, d = -1;
+        // NC_SPEC (sampling only): the draft is drawn from the draft head's own distribution q (same filters), and
+        // checked by speculative sampling; otherwise it is the draft head's best token
+        static const bool spec = env_int("NC_SPEC", 1) != 0;
+        std::vector<std::pair<int, double>> qd;
+        int n_dr = 0, n_ac = 0;
+        auto draft = [&](int t) -> int {
+            qd.clear();
+            if (!spec || sp.temp <= 0.f) return E.best_of(t);
+            qd = dist_of(E.HCd, t - E.head_off, sp);
+            if (qd.empty()) { const int b = E.best_of(t); qd.push_back({b, 1.0}); return b; }
+            return draw(qd, rng);
+        };
         for (size_t i = (size_t) keep; i < ids.size();) {
             const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
             const bool last = i + (size_t) T == ids.size();
@@ -171,7 +194,7 @@ int serve(Engine& E, int win) {
                 int nt[kMaxT];
                 for (int t = 0; t < T; ++t) nt[t] = i + (size_t) t + 1 < ids.size() ? ids[i + (size_t) t + 1] : nx;
                 E.mtp_step(nt, T);
-                if (last) d = E.best_of(T - 1);
+                if (last) d = draft(T - 1);
             }
             E.nohead = false;
             E.pos += T;
@@ -197,14 +220,41 @@ int serve(Engine& E, int win) {
                 if (E.pos + 3 > E.ctx) { fin = "length"; break; }
                 const int T = use_mtp && d >= 0 ? 2 : 1, tk[2] = {nx, d};
                 E.step(tk, T);
-                const int s0 = pick(E, 0, sp, rng);
-                if (T == 2 && s0 == d) {
+                int s0;
+                bool acc;
+                if (T == 2 && spec && sp.temp > 0.f && !qd.empty()) {
+                    // speculative sampling: keep the draft with probability min(1, p(d) / q(d)), else draw from
+                    // max(0, p - q): the tokens follow p exactly
+                    auto p = dist_of(E.HC, 0, sp);
+                    if (p.empty()) p.push_back({E.best_of(0), 1.0});
+                    double pd = 0, qv = 0;
+                    for (auto& x : p) if (x.first == d) pd = x.second;
+                    for (auto& x : qd) if (x.first == d) qv = x.second;
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                    acc = qv > 0 && u * qv < pd;
+                    if (acc) s0 = d;
+                    else {
+                        double tot = 0;
+                        for (auto& x : p) {
+                            double qx = 0;
+                            for (auto& y : qd) if (y.first == x.first) { qx = y.second; break; }
+                            x.second = std::max(0.0, x.second - qx); tot += x.second;
+                        }
+                        if (tot <= 0) s0 = draw(dist_of(E.HC, 0, sp).empty() ? p : dist_of(E.HC, 0, sp), rng);
+                        else { for (auto& x : p) x.second /= tot; s0 = draw(p, rng); }
+                    }
+                } else {
+                    s0 = pick(E, 0, sp, rng);
+                    acc = T == 2 && s0 == d;
+                }
+                if (T == 2) { ++n_dr; n_ac += acc; }
+                if (T == 2 && acc) {
                     const int s1 = pick(E, 1, sp, rng), dd = d, nt[2] = {d, s1};
                     E.mtp_step(nt, 2);
-                    E.pos += 2; nx = s1; d = E.best_of(1);
+                    E.pos += 2; nx = s1; d = draft(1);
                     if (!emit(dd) || !emit(s1)) break;
                 } else {
-                    if (use_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); d = E.best_of(0); }
+                    if (use_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); d = draft(0); }
                     E.pos += 1; nx = s0;
                     if (!emit(s0)) break;
                 }
@@ -212,8 +262,8 @@ int serve(Engine& E, int win) {
         E.cpu->awake(false);
         printf("DONE %d %zu %.1f %.1f %s\n", produced, ids.size(), prompt_ms, ms_since(t1), fin);
         fflush(stdout);
-        fprintf(stderr, "request: %zu prompt tokens (%d reused) in %.0f ms, %d written in %.0f ms (%.1f tok/s), %s\n", ids.size(), keep, prompt_ms,
-                produced, ms_since(t1), produced / std::max(1e-3, ms_since(t1)) * 1e3, fin);
+        fprintf(stderr, "request: %zu prompt tokens (%d reused) in %.0f ms, %d written in %.0f ms (%.1f tok/s), %s; drafts %d accepted %d (%.0f %%)\n", ids.size(), keep, prompt_ms,
+                produced, ms_since(t1), produced / std::max(1e-3, ms_since(t1)) * 1e3, fin, n_dr, n_ac, 100.0 * n_ac / std::max(1, n_dr));
     }
     return 0;
 }

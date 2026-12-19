@@ -129,7 +129,7 @@ struct Engine {
     int *ent_exp = nullptr, zc_n = 0;
     float skip_thr = 0.f; int skip_max = 0; bool skip_renorm = false; int64_t n_skip = 0;   // NC_SKIP
     std::vector<const uint8_t*> zt_host; const uint8_t** zt = nullptr;   // NC_ZC: experts per layer the card reads over PCIe
-    int *ent_slot, *sel, *cand_cnt = nullptr; HostCand* HC = nullptr;
+    int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
     Ctl *C, *hC;
@@ -268,7 +268,7 @@ struct Engine {
         up2 = dev<float>(T * kDim); eh = dev<float>(T * 2 * kDim); hid = dev<float>(T * kDim); logits = dev<float>((size_t) kHeadRows * 262144);
         mq = dev<float>(T * kMqaRows); part = dev<float>((size_t) kHeadRows * kAttBlocks * kAttPart); att = dev<float>((size_t) kEnt * kHid);
         ent_w = dev<float>(kEnt); rawlin = dev<float>(T * kRaw); qlin = dev<float>(T * kQkvRow);
-        cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
+        cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); cand_cnt_d = dev<int>(kHeadRows); HCd = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
         ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); sel = dev<int>((size_t) kHeadRows * kTopAtt); xn = dev<float>(T * kDim); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
         hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
@@ -618,10 +618,8 @@ struct Engine {
         k_zero64<<<1, 32, 0, st>>>(best, kHeadRows);
         P(20);
         k_argmax<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best);
-        if (!draft) {
-            k_cand<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best, C, cand_cnt, HC);
-            k_cand_n<<<1, 32, 0, st>>>(cand_cnt, HC, T);
-        }
+        k_cand<<<T * (h.r / 8192), 256, 0, st>>>(logits, 262144, h.r, best, C, draft ? cand_cnt_d : cand_cnt, draft ? HCd : HC);
+        k_cand_n<<<1, 32, 0, st>>>(draft ? cand_cnt_d : cand_cnt, draft ? HCd : HC, T);
         k_put64<<<1, 32, 0, st>>>(best, hbest, T);
         P(21);
     }
