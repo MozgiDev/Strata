@@ -173,10 +173,10 @@ __device__ __forceinline__ uint32_t extract_bits(const uint32_t* q, int bit) {
     const int k = bit >> 5, sh = bit & 31;
     return sh == 0 ? q[k] : (q[k] >> sh) | (q[k + 1] << (32 - sh));
 }
-/// One warp's 32 rows using int8 quantized x in shared memory (xq: [T][nsb*16] int, xd: [T][nsb*2] float, xsum: [T][nsb*2] int).
+/// One warp's 32 rows using int8 quantized x in shared memory (xq: [T][nsb*16] int, xd: [T][nsb*2] float).
 template <int B, int T>
 __device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, const int* __restrict__ xq, int ldq,
-                                            const float* __restrict__ xd, const int* __restrict__ xsum, int ldd, int sb0, int nsb, float (&y)[T]) {
+                                            const float* __restrict__ xd, int ldd, int sb0, int nsb, float (&y)[T]) {
 #pragma unroll
     for (int t = 0; t < T; ++t) y[t] = 0.f;
     for (int sb = 0; sb < nsb; ++sb) {
@@ -193,11 +193,7 @@ __device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, cons
             const int blk = (sb0 + sb) * 2 + h;
             int a[T];
 #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                if constexpr (B == 6) a[t] = -32 * xsum[t * ldd + blk];
-                else if constexpr (B == 5) a[t] = -16 * xsum[t * ldd + blk];
-                else a[t] = 0;
-            }
+            for (int t = 0; t < T; ++t) a[t] = 0;
             if constexpr (B == 8) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -218,16 +214,16 @@ __device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, cons
             } else if constexpr (B == 6) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const uint32_t u4 = unpack6_u8(extract_bits(q, i * 24));
+                    const int w4 = unpack6_s8(extract_bits(q, i * 24));
 #pragma unroll
-                    for (int t = 0; t < T; ++t) a[t] = nc_dp4a_su(xq[t * ldq + blk * 8 + i], u4, a[t]);
+                    for (int t = 0; t < T; ++t) a[t] = __dp4a(w4, xq[t * ldq + blk * 8 + i], a[t]);
                 }
             } else if constexpr (B == 5) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const uint32_t u4 = unpack5_u8(extract_bits(q, i * 20));
+                    const int w4 = unpack5_s8(extract_bits(q, i * 20));
 #pragma unroll
-                    for (int t = 0; t < T; ++t) a[t] = nc_dp4a_su(xq[t * ldq + blk * 8 + i], u4, a[t]);
+                    for (int t = 0; t < T; ++t) a[t] = __dp4a(w4, xq[t * ldq + blk * 8 + i], a[t]);
                 }
             }
 #pragma unroll
@@ -237,8 +233,7 @@ __device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, cons
 #pragma unroll
     for (int t = 0; t < T; ++t) y[t] *= 1.f / kScaleMul;
 }
-/// Quantized-x decode GEMV (B <= 8): stages x as int8 + per-32-col scale + sum in shared memory (4x smaller smem ->
-/// higher occupancy & single-pass dense FFN w2 at T=2), uses dp4a for inner products.
+/// Quantized-x decode GEMV (B <= 8): stages x as int8 + per-32-col scale in shared memory, uses dp4a for inner products.
 template <int B, int T, int ACT, int KS>
 __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
     extern __shared__ int smem[];
@@ -248,7 +243,6 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
     const int n = nsb * 64, nb = nsb * 2, ldq = n / 4;
     int* xq = smem;
     float* xd = (float*) (xq + T * ldq);
-    int* xsum = (int*) (xd + T * nb);
     // Quantize T * n floats (T * nb blocks of 32): 8 threads per block of 32 (4 floats each)
     for (int w = tid; w < T * ldq; w += kGvThreads) {
         const int t = w / ldq, c = w - t * ldq;
@@ -260,15 +254,7 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
         const float inv = m > 0.f ? 127.f / m : 0.f;
         const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), d = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
         xq[w] = (a & 0xff) | ((b & 0xff) << 8) | ((d & 0xff) << 16) | ((e & 0xff) << 24);
-        if constexpr (B == 5 || B == 6) {
-            int s = a + b + d + e;
-            s += __shfl_xor_sync(0xffffffffu, s, 1);
-            s += __shfl_xor_sync(0xffffffffu, s, 2);
-            s += __shfl_xor_sync(0xffffffffu, s, 4);
-            if ((w & 7) == 0) { xd[w >> 3] = m * (1.f / 127.f); xsum[w >> 3] = s; }
-        } else {
-            if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
-        }
+        if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
     }
     __syncthreads();
     const int sb0 = nsb * k / KS, sb1 = nsb * (k + 1) / KS;
@@ -278,7 +264,7 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
     for (int t = 0; t < T; ++t) a[t] = 0.f;
     if (ok && sb1 > sb0) {
         const uint32_t* w = W + ((size_t) g * nsb + sb0) * sb_words(B) * 32 + lane;
-        gemv_rows_q<B, T>(w, xq, ldq, xd, xsum, nb, sb0, sb1 - sb0, a);
+        gemv_rows_q<B, T>(w, xq, ldq, xd, nb, sb0, sb1 - sb0, a);
     }
     if (KS > 1) {
         float* red = (float*) smem;
@@ -303,7 +289,7 @@ inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, 
     int ks = 1;
     while (ks < 8 && groups * ks < 1536) ks *= 2;
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
-    const size_t xbytes = (size_t) T * (cols + (cols / 32) * (B == 5 || B == 6 ? 8 : 4));
+    const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max(xbytes, ks > 1 ? red : (size_t) 0);
     switch (ks) {
         case 1: k_gemv2q<B, T, ACT, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
@@ -312,13 +298,13 @@ inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, 
         default: k_gemv2q<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
     }
 }
-/// Version 3, for x too large for shared memory (T * cols > 12288 floats, e.g. the dense FFN's w2 at T >= 2): x is staged
-/// in chunks of 12288 / T columns; within each chunk the KS warps of a row group split the columns as in version 2.
+/// Version 3, for x too large for shared memory (T * cols > 12288 floats, e.g. shared/dense FFN w2 at T >= 2): x is staged
+/// in 24 KB chunks (6144 floats -> 4 blocks/SM on sm_61 instead of 2 at 48 KB).
 template <int B, int T, int ACT, int KS>
 __global__ void __launch_bounds__(kGvThreads) k_gemv3(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
     extern __shared__ float4 sx[];
     x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
-    constexpr int CW = 12288 / T / 64;   // superblocks per chunk
+    constexpr int CW = 6144 / T / 64;   // superblocks per 24 KB chunk (48 at T=2, 24 at T=4, 12 at T=8, 6 at T=16)
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
     const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS;
     const bool ok = g * 32 < rows;
@@ -364,7 +350,7 @@ inline void gemv3_launch(const uint32_t* W, const float* x, int ldx, float* y, i
     int ks = 1;
     while (ks < 8 && groups * ks < 1536) ks *= 2;
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
-    const size_t sh = (size_t) 12288 * 4;
+    const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max<size_t>((size_t) 6144 * 4, red);
     switch (ks) {
         case 1: k_gemv3<B, T, ACT, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
         case 2: k_gemv3<B, T, ACT, 2><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
@@ -930,9 +916,9 @@ inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, i
     const int groups = (rows + 31) / 32;
     int ks = 1;
     while (ks < 8 && groups * ks < 1536) ks *= 2;
-    // NC_GV_KS2: with T >= 2 and x staged in more than 16 KB, at most this many warps per row group
+    // NC_GV_KS2: with T >= 2 and large shared x, cap warps/group only when groups >= 128 so small-row matrices (route, mqa out) keep full SM occupancy.
     static const int ks2 = getenv("NC_GV_KS2") ? atoi(getenv("NC_GV_KS2")) : 4;
-    if (SH && T >= 2 && (size_t) T * cols * 4 > 16384) ks = std::min(ks, ks2);
+    if (SH && T >= 2 && groups >= 128 && (size_t) T * cols * 4 > 16384) ks = std::min(ks, ks2);
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = SH ? std::max((size_t) T * cols * 4, red) : (ks > 1 ? red : 0);
     switch (ks) {
@@ -951,7 +937,7 @@ inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, in
         static const int gvq = getenv("NC_GVQ") ? atoi(getenv("NC_GVQ")) : 1;
         if constexpr (B <= 8) {
             const bool want = gvq == 2 || (gvq == 1 && T >= 4 && cols <= 4096);
-            const size_t xbytes = (size_t) T * (cols + (cols / 32) * (B == 5 || B == 6 ? 8 : 4));
+            const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
             if (want && xbytes <= 49152) { gemv2q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
         }
         static const bool v3 = !getenv("NC_GV3_OFF");

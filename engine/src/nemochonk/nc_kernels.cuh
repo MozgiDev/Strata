@@ -585,7 +585,7 @@ __global__ void __launch_bounds__(256) k_iscore4q(const float* __restrict__ iq, 
 /// k_iscore for a window's chunk of up to 16 rows: tiles of 128 keys, read once for all the rows (the one-key-per-thread
 /// kernel reads every key once per row).  Thread = (8 keys, 1 row), the 4 heads of its row: 32 sums over the 128 dims.
 /// The queries stay in shared memory; the keys pass through it 32 dims at a time, dims-major.  Grid-stride over tiles.
-constexpr int kItKeys = 128, kItDims = 32, kItBlocks = 56;
+constexpr int kItKeys = 128, kItDims = 32, kItBlocks = 84;
 __global__ void __launch_bounds__(256) k_iscore16(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
                                                   const Ctl* C, float* __restrict__ sc, int ctx, int t0, int n) {
     const int p0 = C->pos + t0, nkmax = p0 + n;          // row r sees the keys < p0 + r + 1
@@ -679,9 +679,9 @@ __global__ void __launch_bounds__(256) k_iscore16q(const float* __restrict__ iq,
     for (int tile = blockIdx.x; tile * kItKeys < nkmax; tile += gridDim.x) {
         const int k0 = tile * kItKeys;
         __syncthreads();
-        // keys: 128 keys x 32 words, key-fastest stores; one scale per key
+        // keys: 128 keys x 32 words (8 consecutive threads read one 128 B key -> 100% coalesced); one scale per key
         for (int i = id; i < kItKeys * 8; i += 256) {
-            const int kk = i & (kItKeys - 1), c4 = i / kItKeys, key = k0 + kk;   // c4: 4 words (16 dims)
+            const int kk = i >> 3, c4 = i & 7, key = k0 + kk;   // c4: 4 words (16 dims)
             int4 v = make_int4(0, 0, 0, 0);
             if (key < nkmax) v = __ldg((const int4*) ((const int8_t*) IK + (long long) key * c_kvs) + c4);
             ks[(c4 * 4 + 0) * kItKeys + kk] = v.x; ks[(c4 * 4 + 1) * kItKeys + kk] = v.y;
@@ -722,18 +722,25 @@ __global__ void __launch_bounds__(256) k_iscore16q(const float* __restrict__ iq,
 /// The kTopAtt best keys of each row, exactly: a radix select over the order-preserving bits (12 + 12 + 8), then one
 /// pass that takes everything above the threshold and as many ties as are needed.  One block of 1024 threads per row.
 __device__ __forceinline__ uint32_t ord_key(float f) { const uint32_t u = __float_as_uint(f); return u & 0x80000000u ? ~u : u | 0x80000000u; }
+/// Zoomed 12-bit bin over positive floats [2^-16, 2^15) (16x finer than u>>20 -> 16x less atomic contention and fewer ties).
+__device__ __forceinline__ uint32_t zoom_bin(uint32_t u) {
+    constexpr uint32_t kLo = 0xb7800000u, kHi = 0xc7000000u;
+    if (u < kLo) return 0u;
+    if (u >= kHi) return 4095u;
+    return 1u + ((u - kLo) >> 16);
+}
 __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, const Ctl* C, int ctx, int* __restrict__ sels, int t0 = 0) {
-    const int t = blockIdx.x, nk = C->pos + t0 + t + 1, id = threadIdx.x;
+    const int t = blockIdx.x, nk = C->pos + t0 + t + 1, id = threadIdx.x, lane = id & 31;
     if (nk <= kTopAtt) return;
     const float* s = sc + (size_t) t * ctx;
     int* sel = sels + (size_t) t * kTopAtt;
     constexpr int kTieMax = 3072;
     __shared__ int hist[4096], tie_n[kTieMax];
     __shared__ uint32_t tie_u[kTieMax];
-    __shared__ uint32_t prefix, mask, bin0_s;
-    __shared__ int need, cnt, eq, ntie, eq0_cnt;
+    __shared__ uint32_t prefix, mask, bin0_s, hi8_s, lo8_s;
+    __shared__ int need, cnt, eq, ntie, eq0_cnt, dummy_c;
     if (id == 0) { prefix = 0; mask = 0; need = kTopAtt; cnt = 0; eq = 0; ntie = 0; eq0_cnt = 0; }
-    auto pick_bin = [&](int bins_p, int shift_p) {
+    auto pick_bin_simple = [&](int bins_p, uint32_t& out_bin, int& out_cnt) {
         if (id < 32) {
             int base = 0;
             for (int hi = bins_p; hi > 0; hi -= 32) {
@@ -744,66 +751,115 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
                 const int tot = __shfl_sync(0xffffffffu, incl, 31);
                 if (base + tot >= need) {
                     const unsigned m = __ballot_sync(0xffffffffu, base + incl >= need);
-                    const int lane = __ffs(m) - 1, bin = hi - 1 - lane;
-                    const int before = __shfl_sync(0xffffffffu, incl - c, lane);
-                    const int c_bin = __shfl_sync(0xffffffffu, c, lane);
-                    if (id == 0) {
-                        need -= base + before;
-                        prefix |= (uint32_t) bin << shift_p;
-                        mask |= (uint32_t) (bins_p - 1) << shift_p;
-                        if (shift_p == 20) { bin0_s = (uint32_t) bin; eq0_cnt = c_bin; }
-                    }
+                    const int ln = __ffs(m) - 1, bin = hi - 1 - ln;
+                    const int before = __shfl_sync(0xffffffffu, incl - c, ln);
+                    const int c_bin = __shfl_sync(0xffffffffu, c, ln);
+                    if (id == 0) { need -= base + before; out_bin = (uint32_t) bin; out_cnt = c_bin; }
                     break;
                 }
                 base += tot;
             }
         }
     };
-    // Pass 0 (global scan 1): top 12 bits
+    // Pass 0 (global scan 1): float4 vectorized scan into zoomed 12-bit bins with warp-aggregated bin 0 (zeros/negatives)
     for (int i = id; i < 4096; i += 1024) hist[i] = 0;
     __syncthreads();
-    for (int n = id; n < nk; n += 1024) atomicAdd(&hist[ord_key(__ldg(s + n)) >> 20], 1);
+    const int nk4 = nk >> 2;
+    int z_loc = 0;
+    for (int i = id; i < nk4; i += 1024) {
+        const float4 v = __ldg((const float4*) s + i);
+        const uint32_t b0 = zoom_bin(ord_key(v.x));
+        const uint32_t b1 = zoom_bin(ord_key(v.y));
+        const uint32_t b2 = zoom_bin(ord_key(v.z));
+        const uint32_t b3 = zoom_bin(ord_key(v.w));
+        if (b0) atomicAdd(&hist[b0], 1); else ++z_loc;
+        if (b1) atomicAdd(&hist[b1], 1); else ++z_loc;
+        if (b2) atomicAdd(&hist[b2], 1); else ++z_loc;
+        if (b3) atomicAdd(&hist[b3], 1); else ++z_loc;
+    }
+    for (int n = nk4 * 4 + id; n < nk; n += 1024) {
+        const uint32_t b = zoom_bin(ord_key(__ldg(s + n)));
+        if (b) atomicAdd(&hist[b], 1); else ++z_loc;
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) z_loc += __shfl_xor_sync(0xffffffffu, z_loc, d);
+    if (lane == 0 && z_loc) atomicAdd(&hist[0], z_loc);
     __syncthreads();
-    pick_bin(4096, 20);
+    pick_bin_simple(4096, bin0_s, eq0_cnt);
     __syncthreads();
 
     const uint32_t b0 = bin0_s;
-    if (eq0_cnt <= kTieMax) {
-        // Fast 2-scan path: emit all keys strictly above bin0 AND gather only the <= 3072 tied keys into smem!
-        for (int n = id; n < nk; n += 1024) {
-            const uint32_t u = ord_key(__ldg(s + n)), top12 = u >> 20;
-            if (top12 > b0) sel[atomicAdd(&cnt, 1)] = n;
-            else if (top12 == b0) { const int k = atomicAdd(&ntie, 1); tie_n[k] = n; tie_u[k] = u; }
+    if (eq0_cnt <= kTieMax && b0 > 0u && b0 < 4095u) {
+        // Fast 2-scan path: float4 reads + warp-aggregated emit for > b0 and gather for == b0
+        auto emit_one = [&](int idx, uint32_t u, uint32_t b) {
+            const bool gt = b > b0;
+            const bool eqb = b == b0;
+            const unsigned mg = __ballot_sync(0xffffffffu, gt);
+            if (mg) {
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&cnt, __popc(mg));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (gt) sel[base + __popc(mg & ((1u << lane) - 1u))] = idx;
+            }
+            const unsigned me = __ballot_sync(0xffffffffu, eqb);
+            if (me) {
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&ntie, __popc(me));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (eqb) { const int k = base + __popc(me & ((1u << lane) - 1u)); tie_n[k] = idx; tie_u[k] = u; }
+            }
+        };
+        for (int i = id; i < nk4; i += 1024) {
+            const float4 v = __ldg((const float4*) s + i);
+            const uint32_t u0 = ord_key(v.x), u1 = ord_key(v.y), u2 = ord_key(v.z), u3 = ord_key(v.w);
+            emit_one(i * 4 + 0, u0, zoom_bin(u0));
+            emit_one(i * 4 + 1, u1, zoom_bin(u1));
+            emit_one(i * 4 + 2, u2, zoom_bin(u2));
+            emit_one(i * 4 + 3, u3, zoom_bin(u3));
+        }
+        if (nk4 * 4 < nk) {
+            const int n = nk4 * 4 + id;
+            if (n < nk) {
+                const uint32_t u = ord_key(__ldg(s + n)), b = zoom_bin(u);
+                if (b > b0) sel[atomicAdd(&cnt, 1)] = n;
+                else if (b == b0) { const int k = atomicAdd(&ntie, 1); tie_n[k] = n; tie_u[k] = u; }
+            }
         }
         __syncthreads();
         const int nt = ntie;
         if (need > 0 && nt > 0) {
-            const int shifts[2] = {8, 0}, bins[2] = {4096, 256};
-            for (int p = 0; p < 2; ++p) {
-                for (int i = id; i < bins[p]; i += 1024) hist[i] = 0;
-                __syncthreads();
-                const uint32_t pf = prefix, mk = mask;
-                for (int k = id; k < nt; k += 1024) {
-                    const uint32_t u = tie_u[k];
-                    if ((u & mk) == pf) atomicAdd(&hist[(u >> shifts[p]) & (bins[p] - 1)], 1);
-                }
-                __syncthreads();
-                pick_bin(bins[p], shifts[p]);
-                __syncthreads();
-            }
-            const uint32_t thr = prefix;
-            const int nd = need;
+            // Only 16 low bits remain inside one zoomed bin: two tiny 256-bin passes in shared memory
+            for (int i = id; i < 256; i += 1024) hist[i] = 0;
+            __syncthreads();
+            for (int k = id; k < nt; k += 1024) atomicAdd(&hist[(tie_u[k] >> 8) & 255u], 1);
+            __syncthreads();
+            pick_bin_simple(256, hi8_s, dummy_c);
+            __syncthreads();
+            const uint32_t h8 = hi8_s;
+            for (int i = id; i < 256; i += 1024) hist[i] = 0;
+            __syncthreads();
             for (int k = id; k < nt; k += 1024) {
                 const uint32_t u = tie_u[k];
-                if (u > thr) sel[atomicAdd(&cnt, 1)] = tie_n[k];
-                else if (u == thr && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = tie_n[k];
+                if (((u >> 8) & 255u) == h8) atomicAdd(&hist[u & 255u], 1);
+            }
+            __syncthreads();
+            pick_bin_simple(256, lo8_s, dummy_c);
+            __syncthreads();
+            const uint32_t thr16 = (h8 << 8) | lo8_s;
+            const int nd = need;
+            for (int k = id; k < nt; k += 1024) {
+                const uint32_t low16 = tie_u[k] & 0xffffu;
+                if (low16 > thr16) sel[atomicAdd(&cnt, 1)] = tie_n[k];
+                else if (low16 == thr16 && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = tie_n[k];
             }
         }
         return;
     }
-    // Fallback for > 3072 ties at top 12 bits: exact global radix passes 1 & 2
-    const int shifts[2] = {8, 0}, bins[2] = {4096, 256};
-    for (int p = 0; p < 2; ++p) {
+    // Exact full-range 32-bit global radix fallback (handles out-of-range scores or > 3072 ties)
+    if (id == 0) { prefix = 0; mask = 0; need = kTopAtt; }
+    __syncthreads();
+    const int shifts[3] = {20, 8, 0}, bins[3] = {4096, 4096, 256};
+    for (int p = 0; p < 3; ++p) {
         for (int i = id; i < bins[p]; i += 1024) hist[i] = 0;
         __syncthreads();
         const uint32_t pf = prefix, mk = mask;
@@ -812,7 +868,9 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
             if ((u & mk) == pf) atomicAdd(&hist[(u >> shifts[p]) & (bins[p] - 1)], 1);
         }
         __syncthreads();
-        pick_bin(bins[p], shifts[p]);
+        pick_bin_simple(bins[p], hi8_s, dummy_c);
+        __syncthreads();
+        if (id == 0) { prefix |= hi8_s << shifts[p]; mask |= (uint32_t) (bins[p] - 1) << shifts[p]; }
         __syncthreads();
     }
     const uint32_t thr = prefix;
@@ -1223,37 +1281,53 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
             }
         }
     } else {
-        for (int i = id - 32; i < kLat; i += 96) { H->lat[t][i] = r[512 + i]; acc[t * kLat + i] = 0.f; }
+        // Vectorized float4 PCIe writes (192 float4s across 96 threads = 2 coalesced 16 B transactions/thread)
+        float4* h4 = (float4*) H->lat[t];
+        const float4* r4 = (const float4*) (r + 512);
+        float4* a4 = (float4*) (acc + t * kLat);
+        const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int i = id - 32; i < kLat / 4; i += 96) { h4[i] = r4[i]; a4[i] = z4; }
     }
     __syncthreads();
 #endif
-    // NC_SKIP: an expert the host would compute whose weight is below skip_thr is left out (at most max_skip per token,
-    // the lightest first); renorm scales the kept weights back to the full sum.  A skipped entry has weight 0.
-    __shared__ float sw[kTopK];
-    __shared__ int scand[kTopK], sskip[kTopK];
-    if (id < kTopK) {
-        float s = 0.f;
-        for (int n = 0; n < kTopK; ++n) s += sv[n];
-        sw[id] = sv[id] / s * 3.16f;
-        scand[id] = max_skip > 0 && slot[top[id]] < 0 && sw[id] < skip_thr;
-    }
-    __syncthreads();
-    if (id < kTopK) {
-        int rank = 0;
-        for (int n = 0; n < kTopK; ++n) rank += scand[n] && (sw[n] < sw[id] || (sw[n] == sw[id] && n < id));
-        sskip[id] = scand[id] && rank < max_skip;
-    }
-    __syncthreads();
-    if (id < kTopK) {
-        float kept = 0.f;
-        for (int n = 0; n < kTopK; ++n) kept += sskip[n] ? 0.f : sw[n];
-        const float w = sskip[id] ? 0.f : sw[id] * (renorm ? 3.16f / kept : 1.f);
-        const int e = top[id], sl = slot[e];
-        ent_slot[t * kTopK + id] = sl;
-        if (ent_exp) ent_exp[t * kTopK + id] = e;
-        ent_w[t * kTopK + id] = w;
-        H->w[t][id] = w;
-        H->id[t][id] = sl >= 0 ? -1 - e : e;
+    // Warp 0 finishes the kTopK = 10 weights & writes H->id/w/t_route without extra block barriers.
+    if (id < 32) {
+        float w = 0.f;
+        int e = 0, sl = -1;
+        if (id < kTopK) {
+            e = top[id]; sl = slot[e];
+            float s = 0.f;
+#pragma unroll
+            for (int n = 0; n < kTopK; ++n) s += sv[n];
+            w = sv[id] / s * 3.16f;
+        }
+        if (max_skip > 0) {
+            __shared__ float sw[kTopK];
+            __shared__ int scand[kTopK], sskip[kTopK];
+            if (id < kTopK) { sw[id] = w; scand[id] = sl < 0 && w < skip_thr; }
+            __syncwarp();
+            if (id < kTopK) {
+                int rank = 0;
+#pragma unroll
+                for (int n = 0; n < kTopK; ++n) rank += scand[n] && (sw[n] < sw[id] || (sw[n] == sw[id] && n < id));
+                sskip[id] = scand[id] && rank < max_skip;
+            }
+            __syncwarp();
+            if (id < kTopK) {
+                float kept = 0.f;
+#pragma unroll
+                for (int n = 0; n < kTopK; ++n) kept += sskip[n] ? 0.f : sw[n];
+                w = sskip[id] ? 0.f : sw[id] * (renorm ? 3.16f / kept : 1.f);
+            }
+        }
+        if (id < kTopK) {
+            ent_slot[t * kTopK + id] = sl;
+            if (ent_exp) ent_exp[t * kTopK + id] = e;
+            ent_w[t * kTopK + id] = w;
+            H->w[t][id] = w;
+            H->id[t][id] = sl >= 0 ? -1 - e : e;
+        }
+        if (id == 0 && t == 0) { tl_mark(0); unsigned long long g; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g)); H->t_route = g; }
     }
 #ifdef NC_ROUTE_V1
 #pragma unroll
@@ -1264,7 +1338,6 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
 #endif
     __threadfence_system();
     __syncthreads();
-    if (id == 0 && t == 0) { tl_mark(0); unsigned long long g; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g)); H->t_route = g; __threadfence_system(); }
     if (id == 0 && sig) H->seq[t] = C->seq;
 }
 /// Top kPred experts by routing key (sigmoid + bias) for each token, then the signal.  128 threads per token.
