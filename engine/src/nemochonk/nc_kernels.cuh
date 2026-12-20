@@ -225,10 +225,10 @@ __global__ void k_conv(float* __restrict__ raw, const float* __restrict__ lin, c
     }
     if (i >= 65 && i < 68) o[640 + i] = 1.f / (1.f + expf(-r[3][kRawB + h * 3 + i - 65]));
 }
-/// pred[8] = S_warp k, the state's 8 rows of this warp being spread over its lanes (4 columns each)
-__device__ __forceinline__ void st_mul(const float (&S)[8][4], const float (&k)[4], float (&p)[8]) {
+/// pred[8] = S_warp k, the state's 8 rows of this warp spread over its lanes (4 consecutive columns as float4 each)
+__device__ __forceinline__ void st_mul(const float4 (&S)[8], float4 k, float (&p)[8]) {
 #pragma unroll
-    for (int a = 0; a < 8; ++a) p[a] = S[a][0] * k[0] + S[a][1] * k[1] + S[a][2] * k[2] + S[a][3] * k[3];
+    for (int a = 0; a < 8; ++a) p[a] = fmaf(S[a].x, k.x, fmaf(S[a].y, k.y, fmaf(S[a].z, k.z, S[a].w * k.w)));
 #pragma unroll
     for (int a = 0; a < 8; ++a) p[a] = warp_sum(p[a]);
 }
@@ -239,12 +239,11 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
     const int spos = C->spos, pos = C->pos;
     __shared__ float o[kVd];
     const int h = blockIdx.x, id = threadIdx.x, w = id >> 5, l = id & 31;
-    float* Sh = St + (size_t) h * kVd * kKd;
-    float S[8][4], k[4], p[8];
+    float4* Sh = (float4*) (St + (size_t) h * kVd * kKd);
+    float4 S[8];
+    float p[8];
 #pragma unroll
-    for (int a = 0; a < 8; ++a)
-#pragma unroll
-        for (int b = 0; b < 4; ++b) S[a][b] = Sh[(w * 8 + a) * kKd + l + 32 * b];
+    for (int a = 0; a < 8; ++a) S[a] = Sh[(w * 8 + a) * 32 + l];
     const int end = pos + T;
     for (int q = spos; q < end; ++q) {
         const float* e = (qlin && q >= pos ? qlin + (size_t) (q - pos) * kQkvRow : qkv + (size_t) (q & (kRing - 1)) * kQkvRow) + h * kQkv;
@@ -252,29 +251,23 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             const float be = e[705 + j];
-#pragma unroll
-            for (int b = 0; b < 4; ++b) k[b] = e[128 + j * 128 + l + 32 * b];
+            const float4 k = ((const float4*) (e + 128 + j * 128))[l];
             if (j == 0)
 #pragma unroll
-                for (int a = 0; a < 8; ++a)
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) S[a][b] *= dec;
+                for (int a = 0; a < 8; ++a) { S[a].x *= dec; S[a].y *= dec; S[a].z *= dec; S[a].w *= dec; }
             st_mul(S, k, p);
 #pragma unroll
             for (int a = 0; a < 8; ++a) {
                 const float d = (e[512 + j * 64 + w * 8 + a] - p[a]) * be;
-#pragma unroll
-                for (int b = 0; b < 4; ++b) S[a][b] = fmaf(d, k[b], S[a][b]);
+                S[a].x = fmaf(d, k.x, S[a].x); S[a].y = fmaf(d, k.y, S[a].y);
+                S[a].z = fmaf(d, k.z, S[a].z); S[a].w = fmaf(d, k.w, S[a].w);
             }
         }
         if (q == pos - 1 || (q == end - 1 && C->commit))
 #pragma unroll
-            for (int a = 0; a < 8; ++a)
-#pragma unroll
-                for (int b = 0; b < 4; ++b) Sh[(w * 8 + a) * kKd + l + 32 * b] = S[a][b];
+            for (int a = 0; a < 8; ++a) Sh[(w * 8 + a) * 32 + l] = S[a];
         if (q < pos) continue;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) k[b] = e[l + 32 * b];
+        const float4 k = ((const float4*) e)[l];
         st_mul(S, k, p);
         if (l < 8) {
             const float g = lin[(size_t) (q - pos) * kRaw + kRawGate + h * kVd + w * 8 + l];
@@ -291,54 +284,55 @@ __global__ void k_scan(float* __restrict__ St, const float* __restrict__ qkv, co
     }
 }
 
-/// Version 2 (NC_SCAN2): each row of a head's state follows its own delta rule, so one warp takes RPW rows and the
-/// head's 64 rows run in 64 / RPW independent blocks (no barrier per token).  y gets the gated output before its norm;
-/// k_scan_norm applies the RMS norm over the head's 64 values.
+/// Version 2 (NC_SCAN2): each row of a head's state follows its own delta rule, so one warp takes RPW rows (32 threads)
+/// with vectorized float4 state, key & meta loads and interleaved warp_sum reductions (no barrier per token).
 template <int RPW>
 __global__ void __launch_bounds__(32) k_scan2(float* __restrict__ St, const float* __restrict__ qkv, const float* __restrict__ qlin,
                                               const float* __restrict__ lin, const Ctl* C, int T, float* __restrict__ y) {
     constexpr int NW = kVd / RPW;
     const int spos = C->spos, pos = C->pos;
     const int h = blockIdx.x / NW, r0 = (blockIdx.x % NW) * RPW, l = threadIdx.x;
-    float* Sh = St + (size_t) h * kVd * kKd;
-    float S[RPW][4], k[4], p[RPW];
+    float4* Sh = (float4*) (St + (size_t) h * kVd * kKd);
+    float4 S[RPW];
+    float p[RPW];
 #pragma unroll
-    for (int a = 0; a < RPW; ++a)
-#pragma unroll
-        for (int b = 0; b < 4; ++b) S[a][b] = Sh[(r0 + a) * kKd + l + 32 * b];
+    for (int a = 0; a < RPW; ++a) S[a] = Sh[(r0 + a) * 32 + l];
     const int end = pos + T;
     for (int q = spos; q < end; ++q) {
         const float* e = (qlin && q >= pos ? qlin + (size_t) (q - pos) * kQkvRow : qkv + (size_t) (q & (kRing - 1)) * kQkvRow) + h * kQkv;
-        const float dec = e[704];
+        const float4 meta = __ldg((const float4*) (e + 704));
+        const float bes[3] = {meta.y, meta.z, meta.w};
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            const float be = e[705 + j];
-#pragma unroll
-            for (int b = 0; b < 4; ++b) k[b] = e[128 + j * 128 + l + 32 * b];
+            const float be = bes[j];
+            const float4 k = __ldg((const float4*) (e + 128 + j * 128) + l);
             if (j == 0)
 #pragma unroll
-                for (int a = 0; a < RPW; ++a)
+                for (int a = 0; a < RPW; ++a) { S[a].x *= meta.x; S[a].y *= meta.x; S[a].z *= meta.x; S[a].w *= meta.x; }
 #pragma unroll
-                    for (int b = 0; b < 4; ++b) S[a][b] *= dec;
+            for (int a = 0; a < RPW; ++a) p[a] = fmaf(S[a].x, k.x, S[a].y * k.y) + fmaf(S[a].z, k.z, S[a].w * k.w);
 #pragma unroll
-            for (int a = 0; a < RPW; ++a) p[a] = warp_sum(S[a][0] * k[0] + S[a][1] * k[1] + S[a][2] * k[2] + S[a][3] * k[3]);
+            for (int d = 16; d; d >>= 1)
+#pragma unroll
+                for (int a = 0; a < RPW; ++a) p[a] += __shfl_xor_sync(0xffffffffu, p[a], d);
 #pragma unroll
             for (int a = 0; a < RPW; ++a) {
-                const float d = (e[512 + j * 64 + r0 + a] - p[a]) * be;
-#pragma unroll
-                for (int b = 0; b < 4; ++b) S[a][b] = fmaf(d, k[b], S[a][b]);
+                const float d = (__ldg(e + 512 + j * 64 + r0 + a) - p[a]) * be;
+                S[a].x = fmaf(d, k.x, S[a].x); S[a].y = fmaf(d, k.y, S[a].y);
+                S[a].z = fmaf(d, k.z, S[a].z); S[a].w = fmaf(d, k.w, S[a].w);
             }
         }
         if (q == pos - 1 || (q == end - 1 && C->commit))
 #pragma unroll
-            for (int a = 0; a < RPW; ++a)
-#pragma unroll
-                for (int b = 0; b < 4; ++b) Sh[(r0 + a) * kKd + l + 32 * b] = S[a][b];
+            for (int a = 0; a < RPW; ++a) Sh[(r0 + a) * 32 + l] = S[a];
         if (q < pos) continue;
+        const float4 k = __ldg((const float4*) e + l);
 #pragma unroll
-        for (int b = 0; b < 4; ++b) k[b] = e[l + 32 * b];
+        for (int a = 0; a < RPW; ++a) p[a] = fmaf(S[a].x, k.x, S[a].y * k.y) + fmaf(S[a].z, k.z, S[a].w * k.w);
 #pragma unroll
-        for (int a = 0; a < RPW; ++a) p[a] = warp_sum(S[a][0] * k[0] + S[a][1] * k[1] + S[a][2] * k[2] + S[a][3] * k[3]);
+        for (int d = 16; d; d >>= 1)
+#pragma unroll
+            for (int a = 0; a < RPW; ++a) p[a] += __shfl_xor_sync(0xffffffffu, p[a], d);
         if (l < RPW) {
             float pv = p[0];
 #pragma unroll
@@ -733,24 +727,16 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
     if (nk <= kTopAtt) return;
     const float* s = sc + (size_t) t * ctx;
     int* sel = sels + (size_t) t * kTopAtt;
-    __shared__ int hist[4096];
-    __shared__ uint32_t prefix, mask;
-    __shared__ int need, cnt, eq;
-    if (id == 0) { prefix = 0; mask = 0; need = kTopAtt; cnt = 0; eq = 0; }
-    const int shifts[3] = {20, 8, 0}, bins[3] = {4096, 4096, 256};
-    for (int p = 0; p < 3; ++p) {
-        for (int i = id; i < bins[p]; i += 1024) hist[i] = 0;
-        __syncthreads();
-        const uint32_t pf = prefix, mk = mask;
-        for (int n = id; n < nk; n += 1024) {
-            const uint32_t u = ord_key(s[n]);
-            if ((u & mk) == pf) atomicAdd(&hist[(u >> shifts[p]) & (bins[p] - 1)], 1);
-        }
-        __syncthreads();
+    constexpr int kTieMax = 3072;
+    __shared__ int hist[4096], tie_n[kTieMax];
+    __shared__ uint32_t tie_u[kTieMax];
+    __shared__ uint32_t prefix, mask, bin0_s;
+    __shared__ int need, cnt, eq, ntie, eq0_cnt;
+    if (id == 0) { prefix = 0; mask = 0; need = kTopAtt; cnt = 0; eq = 0; ntie = 0; eq0_cnt = 0; }
+    auto pick_bin = [&](int bins_p, int shift_p) {
         if (id < 32) {
-            // the warp walks the bins from the top in slices of 32: a prefix sum per slice, then the slice that crosses `need`
             int base = 0;
-            for (int hi = bins[p]; hi > 0; hi -= 32) {
+            for (int hi = bins_p; hi > 0; hi -= 32) {
                 const int b = hi - 1 - id, c = hist[b];
                 int incl = c;
 #pragma unroll
@@ -760,18 +746,79 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
                     const unsigned m = __ballot_sync(0xffffffffu, base + incl >= need);
                     const int lane = __ffs(m) - 1, bin = hi - 1 - lane;
                     const int before = __shfl_sync(0xffffffffu, incl - c, lane);
-                    if (id == 0) { need -= base + before; prefix |= (uint32_t) bin << shifts[p]; mask |= (uint32_t) (bins[p] - 1) << shifts[p]; }
+                    const int c_bin = __shfl_sync(0xffffffffu, c, lane);
+                    if (id == 0) {
+                        need -= base + before;
+                        prefix |= (uint32_t) bin << shift_p;
+                        mask |= (uint32_t) (bins_p - 1) << shift_p;
+                        if (shift_p == 20) { bin0_s = (uint32_t) bin; eq0_cnt = c_bin; }
+                    }
                     break;
                 }
                 base += tot;
             }
         }
+    };
+    // Pass 0 (global scan 1): top 12 bits
+    for (int i = id; i < 4096; i += 1024) hist[i] = 0;
+    __syncthreads();
+    for (int n = id; n < nk; n += 1024) atomicAdd(&hist[ord_key(__ldg(s + n)) >> 20], 1);
+    __syncthreads();
+    pick_bin(4096, 20);
+    __syncthreads();
+
+    const uint32_t b0 = bin0_s;
+    if (eq0_cnt <= kTieMax) {
+        // Fast 2-scan path: emit all keys strictly above bin0 AND gather only the <= 3072 tied keys into smem!
+        for (int n = id; n < nk; n += 1024) {
+            const uint32_t u = ord_key(__ldg(s + n)), top12 = u >> 20;
+            if (top12 > b0) sel[atomicAdd(&cnt, 1)] = n;
+            else if (top12 == b0) { const int k = atomicAdd(&ntie, 1); tie_n[k] = n; tie_u[k] = u; }
+        }
+        __syncthreads();
+        const int nt = ntie;
+        if (need > 0 && nt > 0) {
+            const int shifts[2] = {8, 0}, bins[2] = {4096, 256};
+            for (int p = 0; p < 2; ++p) {
+                for (int i = id; i < bins[p]; i += 1024) hist[i] = 0;
+                __syncthreads();
+                const uint32_t pf = prefix, mk = mask;
+                for (int k = id; k < nt; k += 1024) {
+                    const uint32_t u = tie_u[k];
+                    if ((u & mk) == pf) atomicAdd(&hist[(u >> shifts[p]) & (bins[p] - 1)], 1);
+                }
+                __syncthreads();
+                pick_bin(bins[p], shifts[p]);
+                __syncthreads();
+            }
+            const uint32_t thr = prefix;
+            const int nd = need;
+            for (int k = id; k < nt; k += 1024) {
+                const uint32_t u = tie_u[k];
+                if (u > thr) sel[atomicAdd(&cnt, 1)] = tie_n[k];
+                else if (u == thr && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = tie_n[k];
+            }
+        }
+        return;
+    }
+    // Fallback for > 3072 ties at top 12 bits: exact global radix passes 1 & 2
+    const int shifts[2] = {8, 0}, bins[2] = {4096, 256};
+    for (int p = 0; p < 2; ++p) {
+        for (int i = id; i < bins[p]; i += 1024) hist[i] = 0;
+        __syncthreads();
+        const uint32_t pf = prefix, mk = mask;
+        for (int n = id; n < nk; n += 1024) {
+            const uint32_t u = ord_key(__ldg(s + n));
+            if ((u & mk) == pf) atomicAdd(&hist[(u >> shifts[p]) & (bins[p] - 1)], 1);
+        }
+        __syncthreads();
+        pick_bin(bins[p], shifts[p]);
         __syncthreads();
     }
     const uint32_t thr = prefix;
     const int nd = need;
     for (int n = id; n < nk; n += 1024) {
-        const uint32_t u = ord_key(s[n]);
+        const uint32_t u = ord_key(__ldg(s + n));
         if (u > thr) sel[atomicAdd(&cnt, 1)] = n;
         else if (u == thr && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = n;
     }
@@ -964,16 +1011,10 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
     const int base = c * kAttChunk * SUB;
     if (base >= n) return;
     __shared__ __align__(16) int qq[16 * 64];          // [head][word] (4 KB)
-    __shared__ __align__(16) float pT[kAttChunk][16];  // [key][head], already times the key's value scale (2 KB)
-    __shared__ float qsc[16], ksc[kAttChunk], vsc[kAttChunk], al[16];
-    // kk + vv (16.9 KB) and red (16 KB) have disjoint lifetimes: aliasing them halves smem (39 -> 23 KB, 4 blocks/SM)
-    __shared__ __align__(16) union {
-        struct { int kk[kAttChunk * KL]; int vv[kAttChunk * 64]; } kv;
-        float red[16 * 256];
-    } su;
-    int* kk = su.kv.kk;
-    int* vv = su.kv.vv;
-    float* red = su.red;
+    __shared__ __align__(16) uint32_t pq[16][8];       // [head][4-key group]: uint8 (0..255) quantized p*vsc (512 B)
+    __shared__ float qsc[16], ksc[kAttChunk], vsc[kAttChunk], al[16], psc[16];
+    __shared__ __align__(16) int kk[kAttChunk * KL];   // 8.7 KB
+    __shared__ __align__(16) int vv[kAttChunk * 64];   // 8.2 KB (total smem ~21.8 KB -> 4 blocks/SM)
     {   // queries: thread = (head id / 16, 16 dims)
         const int h = id >> 4, part = id & 15;
         const float* q = qr + (size_t) t * ldr + h * 256 + part * 16;
@@ -992,11 +1033,12 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
         }
         if (part == 0) qsc[h] = m / 127.f * 0.0625f;
     }
-    float acc[16][4];
+    float acc[16];
 #pragma unroll
-    for (int h = 0; h < 16; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
+    for (int h = 0; h < 16; ++h) acc[h] = 0.f;
     float Ma = -INFINITY, Mb = -INFINITY, La = 0.f, Lb = 0.f;
-    const int kq = id >> 6, dw = id & 63;   // values: quarter kq of the keys, dims 4 dw .. 4 dw + 3
+    const int dw = id >> 2;
+    const uint32_t dsel = (uint32_t) (id & 3) | ((uint32_t) ((id & 3) + 4) << 4);   // 1 output dim per thread (0..255)
     for (int s = 0; s < SUB; ++s) {
         const int n0 = base + s * kAttChunk, cnt = min(n - n0, kAttChunk);
         if (cnt <= 0) break;
@@ -1033,45 +1075,46 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
             const float aa = expf(Ma - na), ab = expf(Mb - nb);
             const float ea = l < cnt ? expf(fa - na) : 0.f, eb = l < cnt ? expf(fb - nb) : 0.f;
             const float vs = l < cnt ? vsc[l] : 0.f;
-            pT[l][w * 2] = ea * vs; pT[l][w * 2 + 1] = eb * vs;
+            const float pa = ea * vs, pb = eb * vs;
+            float pma = pa, pmb = pb;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) { pma = fmaxf(pma, __shfl_xor_sync(0xffffffffu, pma, d)); pmb = fmaxf(pmb, __shfl_xor_sync(0xffffffffu, pmb, d)); }
+            uint32_t qa8 = (uint32_t) __float2int_rn(pma > 0.f ? pa * (255.f / pma) : 0.f);
+            uint32_t qb8 = (uint32_t) __float2int_rn(pmb > 0.f ? pb * (255.f / pmb) : 0.f);
+            qa8 |= __shfl_down_sync(0xffffffffu, qa8, 1) << 8;
+            qa8 |= __shfl_down_sync(0xffffffffu, qa8, 2) << 16;
+            qb8 |= __shfl_down_sync(0xffffffffu, qb8, 1) << 8;
+            qb8 |= __shfl_down_sync(0xffffffffu, qb8, 2) << 16;
+            if ((l & 3) == 0) { pq[w * 2][l >> 2] = qa8; pq[w * 2 + 1][l >> 2] = qb8; }
             La = La * aa + warp_sum(ea); Lb = Lb * ab + warp_sum(eb);
             Ma = na; Mb = nb;
-            if (l == 0) { al[w * 2] = aa; al[w * 2 + 1] = ab; }
+            if (l == 0) { al[w * 2] = aa; al[w * 2 + 1] = ab; psc[w * 2] = pma * (1.f / 255.f); psc[w * 2 + 1] = pmb * (1.f / 255.f); }
         }
         __syncthreads();
 #pragma unroll
-        for (int h = 0; h < 16; ++h) { const float f = al[h]; acc[h][0] *= f; acc[h][1] *= f; acc[h][2] *= f; acc[h][3] *= f; }
-        for (int r = kq * 8; r < kq * 8 + 8 && r < cnt; ++r) {
-            const int vw = vv[r * 64 + dw];
-            const float v0 = (float) (int8_t) vw, v1 = (float) (int8_t) (vw >> 8), v2 = (float) (int8_t) (vw >> 16), v3 = (float) (int8_t) (vw >> 24);
+        for (int h = 0; h < 16; ++h) acc[h] *= al[h];
+        int sum[16];
 #pragma unroll
-            for (int h4 = 0; h4 < 4; ++h4) {
-                const float4 p = *(const float4*) &pT[r][h4 * 4];
-                const float pp[4] = {p.x, p.y, p.z, p.w};
+        for (int h = 0; h < 16; ++h) sum[h] = 0;
+        const int nkg = (cnt + 3) >> 2;
+        for (int kg = 0; kg < nkg; ++kg) {
+            const uint32_t r0 = (uint32_t) vv[(kg * 4 + 0) * 64 + dw];
+            const uint32_t r1 = (uint32_t) vv[(kg * 4 + 1) * 64 + dw];
+            const uint32_t r2 = (uint32_t) vv[(kg * 4 + 2) * 64 + dw];
+            const uint32_t r3 = (uint32_t) vv[(kg * 4 + 3) * 64 + dw];
+            const uint32_t b01 = __byte_perm(r0, r1, dsel);
+            const uint32_t b23 = __byte_perm(r2, r3, dsel);
+            const int v4 = (int) __byte_perm(b01, b23, 0x5410u);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float* A = acc[h4 * 4 + j];
-                    A[0] = fmaf(pp[j], v0, A[0]); A[1] = fmaf(pp[j], v1, A[1]); A[2] = fmaf(pp[j], v2, A[2]); A[3] = fmaf(pp[j], v3, A[3]);
-                }
-            }
+            for (int h = 0; h < 16; ++h) sum[h] = nc_dp4a_su(v4, pq[h][kg], sum[h]);
         }
+#pragma unroll
+        for (int h = 0; h < 16; ++h) acc[h] = fmaf((float) sum[h], psc[h], acc[h]);
     }
-    // the four quarters' sums: 3, 2, 1 add into red in turn, then quarter 0 adds its own and writes
     float* o = parts + (size_t) t * kAttBlocks * kAttPart + (size_t) c * kAttPart;
     if (l == 0) { o[(w * 2) * 258] = Ma; o[(w * 2) * 258 + 1] = La; o[(w * 2 + 1) * 258] = Mb; o[(w * 2 + 1) * 258 + 1] = Lb; }
-    for (int q = 3; q >= 0; --q) {
-        __syncthreads();
-        if (kq == q)
 #pragma unroll
-            for (int h = 0; h < 16; ++h)
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float* r = red + h * 256 + dw * 4 + j;
-                    *r = (q == 3 ? 0.f : *r) + acc[h][j];
-                }
-    }
-    __syncthreads();
-    for (int i = id; i < 16 * 256; i += 256) o[(i >> 8) * 258 + 2 + (i & 255)] = red[i];
+    for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = acc[h];
 }
 /// Zeroes one layer's keys (K, V, IK and their scales: `bytes` per position) at positions C->pos .. C->pos + T - 1.
 __global__ void k_kvzero(__half* __restrict__ K, const Ctl* C, int bytes) {
