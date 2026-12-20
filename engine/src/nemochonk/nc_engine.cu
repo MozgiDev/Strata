@@ -572,18 +572,23 @@ struct Engine {
         if (l.mix == 'M') {
             P(0);
             gv(l.in, 0, x, kDim, rawlin, kRaw, T);
+            const bool ring_dir = T <= 8;
             P(2);
-            k_conv<<<T * kHeads, 128, 0, st>>>(l.raw, rawlin, l.conv, l.alog, l.dtb, C, qlin);
+            if (ring_dir) k_conv<true><<<T * kHeads, 128, 0, st>>>(l.raw, rawlin, l.conv, l.alog, l.dtb, C, l.qkv);
+            else k_conv<false><<<T * kHeads, 128, 0, st>>>(l.raw, rawlin, l.conv, l.alog, l.dtb, C, qlin);
             P(3);
             static const int sc2e = env_int("NC_SCAN2", 4);   // rows per warp of k_scan2 on windows of more than 4 rows (0: version 1)
             const int sc2 = T > 4 ? sc2e : 0;
-            if (sc2 == 4) { k_scan2<4><<<kHeads * (kVd / 4), 32, 0, st>>>(l.S, l.qkv, qlin, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
-            else if (sc2 == 2) { k_scan2<2><<<kHeads * (kVd / 2), 32, 0, st>>>(l.S, l.qkv, qlin, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
-            else if (sc2 == 8) { k_scan2<8><<<kHeads * (kVd / 8), 32, 0, st>>>(l.S, l.qkv, qlin, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
-            else k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, qlin, rawlin, l.onorm, C, T, att);
+            const float* qsrc = ring_dir ? nullptr : qlin;
+            if (sc2 == 4) { k_scan2<4><<<kHeads * (kVd / 4), 32, 0, st>>>(l.S, l.qkv, qsrc, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
+            else if (sc2 == 2) { k_scan2<2><<<kHeads * (kVd / 2), 32, 0, st>>>(l.S, l.qkv, qsrc, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
+            else if (sc2 == 8) { k_scan2<8><<<kHeads * (kVd / 8), 32, 0, st>>>(l.S, l.qkv, qsrc, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
+            else k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, qsrc, rawlin, l.onorm, C, T, att);
             P(1);
-            const int r0 = std::max(0, T - 16);   // the rings keep the window's last 16 rows
-            k_ring2<<<(T - r0) * 36, 256, 0, st>>>(rawlin, qlin, C, r0, l.raw, l.qkv);
+            if (!ring_dir) {
+                const int r0 = std::max(0, T - 16);   // the rings keep the window's last 16 rows
+                k_ring2<<<(T - r0) * 36, 256, 0, st>>>(rawlin, qlin, C, r0, l.raw, l.qkv);
+            }
             P(4);
             gv(l.out, 0, att, 1536, mix, kDim, T);
         } else {
@@ -667,12 +672,12 @@ struct Engine {
                 } else if (T <= 4) {
                     k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts);
                     k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
-                } else if (env_int("NC_EXPGEMM", 1) != 0) {   // long windows: 2D register-tiled dp4a GEMM (groups of up to 32 tokens)
+                } else if (env_int("NC_EXPGEMM", 1) != 0) {   // long windows: 2D register-tiled double-buffered dp4a GEMM (groups of up to 32 tokens)
                     const int ne = T * kTopK, max_g = std::min(ne, kExperts + ne / 32);
                     k_groups<32><<<1, 1024, 0, st>>>(ent_slot, ne, grp_n, grp_e, grp_ord, grp_rk, grp_slot, grp_cnt);
                     k_quant_rt<<<T, 192, 0, st>>>(rt, rt_q, rt_d);
-                    k_exp1_gemm<<<max_g * 64, 128, 0, st>>>(pool, rt_q, rt_d, hq, hd, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
-                    k_exp2_gemm<<<max_g * 12 * kE2GemmParts, 128, 0, st>>>(pool, ent_w, hq, hd, acc, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
+                    k_exp1_gemm<<<max_g * 64, 64, 0, st>>>(pool, rt_q, rt_d, hq, hd, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
+                    k_exp2_gemm<<<max_g * 12 * kE2GemmParts, 64, 0, st>>>(pool, ent_w, hq, hd, acc, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
                 } else if (env_int("NC_GRP", 16) >= 16) {   // fallback: 2 rows/thread compacted groups (up to 16 tokens)
                     const int ne = T * kTopK, max_g = std::min(ne, kExperts + ne / 16);
                     k_groups<16><<<1, 1024, 0, st>>>(ent_slot, ne, grp_n, grp_e, grp_ord, grp_rk, grp_slot, grp_cnt);
@@ -907,7 +912,7 @@ struct Engine {
             adapt(mi, T);
             // NC_UP_EARLY=k: flush completed layers (< mi) every k layers so H2D copies overlap with trunk compute
             static const int early = env_int("NC_UP_EARLY", 14);
-            if (early > 0 && T <= kHeadRows && mi > 0 && mi < n_moe - 2 && (mi + 1) % early == 0)
+            if (early > 0 && T <= 4 && mi > 0 && mi < n_moe - 2 && (mi + 1) % early == 0)
                 flush((dyn_up * early + n_moe - 2) / (n_moe - 1), mi - 1);
         }
     }
@@ -1076,7 +1081,7 @@ struct Engine {
             // a long window: NC_UP_LONG copies per 16 rows (the cache follows a long prompt's topic as often as before)
             static const int up_long = env_int("NC_UP_LONG", 24);
             const int budget = T > kHeadRows ? up_long * ((T + 15) / 16) : dyn_up;
-            flush(early > 0 && T <= kHeadRows ? std::max(0, budget - (int) (n_up - up_at_step)) : budget);
+            flush(early > 0 && T <= 4 ? std::max(0, budget - (int) (n_up - up_at_step)) : budget);
             staged_step = 0;
             std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
             t_flush += ms_since(f0);

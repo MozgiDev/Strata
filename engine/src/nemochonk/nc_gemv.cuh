@@ -146,6 +146,18 @@ __device__ __forceinline__ int unpack4_s8(uint32_t u) {
     const uint32_t hi = __byte_perm(0xfbfaf9f8u, 0xfffefdfcu, u);
     return (int) __byte_perm(lo, hi, sel);
 }
+/// Unpack 4 signed 6-bit values (low 24 bits of v) to 4 packed signed int8 bytes (SWAR, zero borrow).
+__device__ __forceinline__ int unpack6_s8(uint32_t v) {
+    const uint32_t u = (v & 0x3fu) | ((v & 0xfc0u) << 2) | ((v & 0x3f000u) << 4) | ((v & 0xfc0000u) << 6);
+    const uint32_t s = u & 0x20202020u;
+    return (int) (u | (s << 1) | (s << 2));
+}
+/// Unpack 4 signed 5-bit values (low 20 bits of v) to 4 packed signed int8 bytes (SWAR, zero borrow).
+__device__ __forceinline__ int unpack5_s8(uint32_t v) {
+    const uint32_t u = (v & 0x1fu) | ((v & 0x3e0u) << 3) | ((v & 0x7c00u) << 6) | ((v & 0xf8000u) << 9);
+    const uint32_t s = u & 0x10101010u;
+    return (int) (u | (s << 1) | (s << 2) | (s << 3));
+}
 /// Unpack 4 signed 6-bit values (low 24 bits of v) to 4 unsigned bytes (value + 32 in 0..63).
 __device__ __forceinline__ uint32_t unpack6_u8(uint32_t v) {
     v ^= 0x00820820u;
@@ -740,6 +752,144 @@ __global__ void __launch_bounds__(256) k_gemm8w(const uint32_t* __restrict__ W, 
         }
     }
 }
+/// Double-buffered software-pipelined k_gemm8 (RB=2: 64x128 tile, 1 __syncthreads() per 32 cols, overlapped global loads).
+template <int B, int ACT>
+__global__ void __launch_bounds__(256) k_gemm8_db(const uint32_t* __restrict__ W, float* __restrict__ y,
+                                                  int ldy, int rows, int nsb, int T,
+                                                  const int8_t* __restrict__ xq, const float* __restrict__ xd) {
+    constexpr int RB = 2, BR = 64, RT = 4, WL = 68, XL = 132, NV = 8;
+    const int t0 = blockIdx.y * 128, Tn = min(128, T - t0);
+    if (Tn <= 0) return;
+    y += (size_t) t0 * ldy;
+    const int cols = nsb * 64, nb = nsb * 2;
+    xq += (size_t) t0 * cols;
+    xd += (size_t) t0 * nb;
+
+    __shared__ int4 ws4[2][8 * WL / 4];
+    __shared__ int4 xs4[2][8 * XL / 4];
+    __shared__ __align__(16) float sw[2][BR];
+    __shared__ __align__(16) float dx[2][128];
+
+    const int tid = threadIdx.x, tr = tid & 15, tt = tid >> 4;
+    const int groups = (rows + 31) / 32, g0 = blockIdx.x * RB;
+    const int dr = tid & 63, dp = tid >> 6, dg = g0 + (dr >> 5), dl = dr & 31;
+    const bool dok = dg < groups;
+    const uint32_t* wg = W + (size_t) (dok ? dg : 0) * nsb * sb_words(B) * 32 + dl;
+    const int b0 = dp * NV * B, w0 = b0 >> 5;
+    const int xt = tid >> 1, xhw = tid & 1;
+    const bool xok = xt < Tn;
+
+    auto load_gmem = [&](int step, int4& xv, float& xdv, uint32_t& q0, uint32_t& q1, uint32_t& s2) {
+        const int sb = step >> 1, h = step & 1;
+        xv = xok ? __ldg((const int4*) (xq + (size_t) xt * cols + step * 32 + xhw * 16)) : make_int4(0, 0, 0, 0);
+        if (xhw == 0) xdv = xok ? __ldg(xd + (size_t) xt * nb + step) : 0.f;
+        if (dok) {
+            const uint32_t* w = wg + (size_t) sb * sb_words(B) * 32;
+            if (dp == 0 && h == 0) s2 = __ldg(w);
+            const uint32_t* wh = w + 32 * (1 + h * B + w0);
+            q0 = __ldg(wh);
+            if constexpr (B != 4) q1 = __ldg(wh + 32);
+            else q1 = 0u;
+        } else {
+            s2 = 0u; q0 = 0u; q1 = 0u;
+        }
+    };
+
+    auto store_smem = [&](int buf, int h, const int4& xv, float xdv, uint32_t q0, uint32_t q1, uint32_t s2) {
+        int* xs = (int*) xs4[buf];
+        xs[(xhw * 4 + 0) * XL + xt] = xv.x;
+        xs[(xhw * 4 + 1) * XL + xt] = xv.y;
+        xs[(xhw * 4 + 2) * XL + xt] = xv.z;
+        xs[(xhw * 4 + 3) * XL + xt] = xv.w;
+        if (xhw == 0) dx[buf][xt] = xdv;
+
+        int* ws = (int*) ws4[buf];
+        if (!dok) {
+            ws[(dp * 2 + 0) * WL + dr] = 0;
+            ws[(dp * 2 + 1) * WL + dr] = 0;
+            if (dp == 0) sw[buf][dr] = 0.f;
+        } else {
+            if (dp == 0) sw[buf][dr] = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff))) * (1.f / kScaleMul);
+            int wv0, wv1;
+            if constexpr (B == 8) {
+                wv0 = (int) q0; wv1 = (int) q1;
+            } else if constexpr (B == 4) {
+                wv0 = unpack4_s8(q0); wv1 = unpack4_s8(q0 >> 16);
+            } else if constexpr (B == 6) {
+                const bool odd = (dp & 1) != 0;
+                const uint32_t v0 = odd ? ((q0 >> 16) | (q1 << 16)) : q0;
+                const uint32_t v1 = odd ? (q1 >> 8) : ((q0 >> 24) | (q1 << 8));
+                wv0 = unpack6_s8(v0); wv1 = unpack6_s8(v1);
+            } else { // B == 5: bsh in {0, 8, 16, 24}
+                const int bsh = b0 & 31;
+                const uint32_t v0 = bsh == 0 ? q0 : ((q0 >> bsh) | (q1 << (32 - bsh)));
+                const uint32_t v1 = bsh < 12 ? ((q0 >> (bsh + 20)) | (q1 << (12 - bsh))) : (q1 >> (bsh - 12));
+                wv0 = unpack5_s8(v0); wv1 = unpack5_s8(v1);
+            }
+            ws[(dp * 2 + 0) * WL + dr] = wv0;
+            ws[(dp * 2 + 1) * WL + dr] = wv1;
+        }
+    };
+
+    float acc[RT][8];
+#pragma unroll
+    for (int i = 0; i < RT; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+
+    int4 xv; float xdv = 0.f; uint32_t q0 = 0u, q1 = 0u, s2 = 0u;
+    load_gmem(0, xv, xdv, q0, q1, s2);
+    store_smem(0, 0, xv, xdv, q0, q1, s2);
+    __syncthreads();
+
+    for (int step = 0; step < nb; ++step) {
+        const int cur = step & 1, nxt = cur ^ 1;
+        if (step + 1 < nb) load_gmem(step + 1, xv, xdv, q0, q1, s2);
+
+        const int* ws = (const int*) ws4[cur];
+        const int* xs = (const int*) xs4[cur];
+        int is[RT][8];
+#pragma unroll
+        for (int i = 0; i < RT; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) is[i][j] = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int4 a = *(const int4*) (ws + k * WL + tr * 4);
+            const int av[4] = {a.x, a.y, a.z, a.w};
+            const int4 b0 = *(const int4*) (xs + k * XL + tt * 8), b1 = *(const int4*) (xs + k * XL + tt * 8 + 4);
+            const int bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) is[i][j] = __dp4a(av[i], bv[j], is[i][j]);
+        }
+        const float4 sa = *(const float4*) (&sw[cur][0] + tr * 4);
+        const float sv[4] = {sa.x, sa.y, sa.z, sa.w};
+        const float4 da = *(const float4*) (&dx[cur][0] + tt * 8), db = *(const float4*) (&dx[cur][0] + tt * 8 + 4);
+        const float dv[8] = {da.x, da.y, da.z, da.w, db.x, db.y, db.z, db.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = fmaf((float) is[i][j], sv[i] * dv[j], acc[i][j]);
+
+        if (step + 1 < nb) {
+            store_smem(nxt, (step + 1) & 1, xv, xdv, q0, q1, s2);
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < RT; ++i) {
+        const int row = g0 * 32 + tr * 4 + i;
+        if (row >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int t = tt * 8 + j;
+            if (t < Tn) y[(size_t) t * ldy + row] = ACT == kActReluSq ? crelu2(acc[i][j]) : acc[i][j];
+        }
+    }
+}
 template <int B, int ACT>
 inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int T, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
@@ -749,6 +899,7 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
         constexpr int BB = B <= 8 ? B : 8;
         static const int rb8 = getenv("NC_GEMM8_RB") ? atoi(getenv("NC_GEMM8_RB")) : 2;   // 2 or 4: rows per block / 32
         static const bool pre = getenv("NC_GEMM8_PRE") ? atoi(getenv("NC_GEMM8_PRE")) != 0 : true;
+        static const bool db = getenv("NC_GEMM8_DB") ? atoi(getenv("NC_GEMM8_DB")) != 0 : true;
         const int r = rb8 == 4 ? 4 : 2;
         const int ty = (T + 127) / 128;
         const dim3 g((groups + r - 1) / r, ty);
@@ -758,6 +909,7 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
             k_qx<<<(nw + 7) / 8, 256, 0, st>>>(x, ldx, cols, sc.q, sc.d, T);
             static const bool k64 = getenv("NC_GEMM8_K64") ? atoi(getenv("NC_GEMM8_K64")) != 0 : false;
             if (k64 && r == 2 && ty == 1) { k_gemm8w<BB, ACT, 2><<<dim3(g.x, 1), 256, 0, st>>>(W, y, ldy, rows, nsb, T, sc.q, sc.d); return; }
+            if (r == 2 && db) { k_gemm8_db<BB, ACT><<<g, 256, 0, st>>>(W, y, ldy, rows, nsb, T, sc.q, sc.d); return; }
             if (r == 2) k_gemm8<BB, ACT, 2, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
             else k_gemm8<BB, ACT, 4, true><<<g, 256, 0, st>>>(W, x, ldx, y, ldy, rows, nsb, T, sc.q, sc.d);
         } else {
