@@ -317,12 +317,11 @@ struct Engine {
                      sz_isc = al256((size_t) kHeadRows * ctx * 4);
         const size_t sz_sh = al256(T * kDim * 4), sz_up2 = al256(T * kDim * 4), sz_h1 = al256(T * 12288 * 4),
                      sz_hq = al256(T * kTopK * kHid), sz_hd = al256(T * kTopK * (kHid / 32) * 4),
-                     sz_rtq = al256(T * (kLat / 4) * 4), sz_rtd = al256(T * (kLat / 32) * 4),
                      sz_att_exp = al256(T * kTopK * kHid * 4);
         const size_t sz_eh = al256(T * 2 * kDim * 4), sz_logits = al256((size_t) kHeadRows * 262144 * 4);
         const size_t ph_gdp = sz_mix + sz_att_gdp + sz_rawlin + sz_qlin;
         const size_t ph_mqa = sz_mix + sz_att_mqa + (dbg_idx ? 0 : sz_mq + sz_iqv + sz_isc) + sz_xn + sz_part;
-        const size_t ph_moe = sz_sh + sz_up2 + sz_h1 + (exp_u8 ? sz_hq + sz_hd + sz_rtq + sz_rtd : sz_att_exp);
+        const size_t ph_moe = sz_sh + sz_up2 + sz_h1 + (exp_u8 ? sz_hq + sz_hd : sz_att_exp);
         const size_t ph_mtp = sz_mix + sz_eh;
         const size_t arena = std::max({ph_gdp, ph_mqa, ph_moe, ph_mtp, sz_logits});
         scratch = dev<uint8_t>(arena);
@@ -338,14 +337,14 @@ struct Engine {
         part = (float*) (scratch + o); o += sz_part;
         if (dbg_idx) { mq = dev<float>(T * kMqaRows); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); }
         else { mq = (float*) (scratch + o); o += sz_mq; iqv = (float*) (scratch + o); o += sz_iqv; isc = (float*) (scratch + o); }
-        // Phase C (MoE / Dense FFN): sh | up2 | h1 | (hq + hd + rt_q + rt_d  or  att_exp)
+        // Phase C (MoE / Dense FFN): sh | up2 | h1 | (hq + hd  or  att_exp)
         sh = (float*) scratch;
         up2 = (float*) (scratch + sz_sh);
         h1 = (float*) (scratch + sz_sh + sz_up2);
         hq = scratch + sz_sh + sz_up2 + sz_h1;
         hd = (float*) (hq + sz_hq);
-        rt_q = (int*) (hq + sz_hq + sz_hd);
-        rt_d = (float*) (hq + sz_hq + sz_hd + sz_rtq);
+        rt_q = dev<int>(T * (kLat / 4));     // persistent across moe_begin -> mixer -> moe_end (~0.86 MiB)
+        rt_d = dev<float>(T * (kLat / 32));
         att_exp = (float*) hq;   // legacy NC_EXP != 4 float hidden buffer (disjoint from mixer's att)
         // Phase D (MTP init): mix | eh
         eh = (float*) (scratch + sz_mix);
@@ -639,7 +638,7 @@ struct Engine {
         P(11);
         const int lim = zc_n > 0 ? (int) std::min<int64_t>(kExperts, std::max<int64_t>(0, (int64_t) (reg_end / kRec) - (int64_t) l.mi * kExperts)) : 0;
         k_route<<<T, 128, 0, st>>>(rt, l.bias, slot_tab + (size_t) l.mi * kExperts, HO + l.mi, C, ent_slot, ent_w, acc, ent_exp, lim == 0,
-                                   skip_thr, skip_max, skip_renorm);
+                                   skip_thr, skip_max, skip_renorm, rt_q, rt_d);
         if (lim > 0) k_zc<<<1, 32, 0, st>>>(ent_slot, ent_exp, HO + l.mi, C, T, zc_n, lim);
         if (pred && l.mi + 1 < 28 && env_int("NC_PRED_EARLY", 0)) enqueue_pred(l, T);
     }
@@ -667,15 +666,14 @@ struct Engine {
                 }
             } else if (ev == 4) {
                 if (T <= 2) {
-                    k_exp1q<2><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts);
+                    k_exp1q<2><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, nullptr, nullptr, nullptr, nullptr, rt_q, rt_d);
                     k_exp2q<2><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
                 } else if (T <= 4) {
-                    k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts);
+                    k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, nullptr, nullptr, nullptr, nullptr, rt_q, rt_d);
                     k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
-                } else if (env_int("NC_EXPGEMM", 1) != 0) {   // long windows: 2D register-tiled double-buffered dp4a GEMM (groups of up to 32 tokens)
+                } else if (env_int("NC_EXPGEMM", 1) != 0) {   // long windows: 2D register-tiled double-buffered dp4a GEMM (rt_q/rt_d already quantized in k_route)
                     const int ne = T * kTopK, max_g = std::min(ne, kExperts + ne / 32);
                     k_groups<32><<<1, 1024, 0, st>>>(ent_slot, ne, grp_n, grp_e, grp_ord, grp_rk, grp_slot, grp_cnt);
-                    k_quant_rt<<<T, 192, 0, st>>>(rt, rt_q, rt_d);
                     k_exp1_gemm<<<max_g * 64, 64, 0, st>>>(pool, rt_q, rt_d, hq, hd, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
                     k_exp2_gemm<<<max_g * 12 * kE2GemmParts, 64, 0, st>>>(pool, ent_w, hq, hd, acc, zt, l.mi * kExperts, grp_n, grp_e, grp_slot, grp_cnt);
                 } else if (env_int("NC_GRP", 16) >= 16) {   // fallback: 2 rows/thread compacted groups (up to 16 tokens)
@@ -712,7 +710,7 @@ struct Engine {
             else k_finup<8, 2, 8><<<blocks, kGvThreads, sh, st>>>(l.up.w, acc, HI + l.mi, C, l.lnorm, z, up2, kDim, l.up.r, kLat / 64, l.mi);
             P(16);
         } else {
-            k_moe_fin<<<T, 256, 0, st>>>(acc, HI + l.mi, C, l.lnorm, z);
+            k_moe_fin<<<T, 192, 0, st>>>(acc, HI + l.mi, C, l.lnorm, z);
             P(16);
             gv(l.up, 0, z, kLat, up2, kDim, T);
         }

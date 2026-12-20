@@ -1212,7 +1212,7 @@ __device__ __forceinline__ void tl_mark(int kind) {
 /// rt: [T][1280], 512 logits then the latent.  ent_slot / ent_w: [T][10]; acc is cleared.
 __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ bias, const int16_t* __restrict__ slot, HostOut* H,
                         const Ctl* C, int* __restrict__ ent_slot, float* __restrict__ ent_w, float* __restrict__ acc, int* __restrict__ ent_exp = nullptr, bool sig = true,
-                        float skip_thr = 0.f, int max_skip = 0, bool renorm = false) {
+                        float skip_thr = 0.f, int max_skip = 0, bool renorm = false, int* __restrict__ rt_q = nullptr, float* __restrict__ rt_d = nullptr) {
     __shared__ float sk[4], sv[kTopK];
     __shared__ int si[4], top[kTopK];
     const int t = blockIdx.x, id = threadIdx.x;   // 128 threads
@@ -1281,12 +1281,30 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
             }
         }
     } else {
-        // Vectorized float4 PCIe writes (192 float4s across 96 threads = 2 coalesced 16 B transactions/thread)
+        // Vectorized float4 PCIe writes + fused int8 quantization into rt_q/rt_d (zero extra global reads, eliminates k_quant_rt & 16x quant_x8 in k_exp1q!)
         float4* h4 = (float4*) H->lat[t];
         const float4* r4 = (const float4*) (r + 512);
         float4* a4 = (float4*) (acc + t * kLat);
         const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int i = id - 32; i < kLat / 4; i += 96) { h4[i] = r4[i]; a4[i] = z4; }
+        int* rq = rt_q ? rt_q + (size_t) t * (kLat / 4) : nullptr;
+        float* rd = rt_d ? rt_d + (size_t) t * (kLat / 32) : nullptr;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int i = (id - 32) + pass * 96;
+            const float4 v = r4[i];
+            h4[i] = v;
+            a4[i] = z4;
+            if (rq) {
+                float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+                const float inv = m > 0.f ? 127.f / m : 0.f;
+                const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), c = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
+                rq[i] = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((e & 0xff) << 24);
+                if ((i & 7) == 0) rd[i >> 3] = m * (1.f / 127.f);
+            }
+        }
     }
     __syncthreads();
 #endif
@@ -1745,7 +1763,8 @@ template <int G>
 __global__ void __launch_bounds__(256) k_exp1q(const uint8_t* __restrict__ pool, const int* __restrict__ ent_slot, const float* __restrict__ rt,
                                                uint8_t* __restrict__ hq, float* __restrict__ hd,
                                                const uint8_t* const* zt = nullptr, int lb = 0, const int* grp_n = nullptr, const int* grp_e = nullptr,
-                                               const int* grp_slot = nullptr, const int* grp_cnt = nullptr) {
+                                               const int* grp_slot = nullptr, const int* grp_cnt = nullptr,
+                                               const int* __restrict__ rt_q = nullptr, const float* __restrict__ rt_d = nullptr) {
     const int g = blockIdx.x / 16, ne = gridDim.x / 16;
     int ents[kGrpMax], n, sl;
     if (grp_cnt) {
@@ -1757,10 +1776,21 @@ __global__ void __launch_bounds__(256) k_exp1q(const uint8_t* __restrict__ pool,
         if (!n) return;
         sl = ent_slot[g];
     }
-    __shared__ int xq[G * kLat / 4];
+    __shared__ __align__(16) int xq[G * kLat / 4];
     __shared__ float xd[G * kLat / 32];
-    for (int j = 0; j < n; ++j) {
-        if (threadIdx.x < kLat / 4) quant_x8(rt + (size_t) (ents[j] / kTopK) * 1280 + 512, kLat, xq + j * (kLat / 4), xd + j * (kLat / 32), kLat / 4);
+    if (rt_q) {
+        for (int i = threadIdx.x; i < n * (kLat / 16); i += 256) {
+            const int j = i / (kLat / 16), c4 = i - j * (kLat / 16);
+            ((int4*) (xq + j * (kLat / 4)))[c4] = __ldg((const int4*) (rt_q + (size_t) (ents[j] / kTopK) * (kLat / 4)) + c4);
+        }
+        for (int i = threadIdx.x; i < n * (kLat / 32); i += 256) {
+            const int j = i / (kLat / 32), b = i - j * (kLat / 32);
+            xd[j * (kLat / 32) + b] = __ldg(rt_d + (size_t) (ents[j] / kTopK) * (kLat / 32) + b);
+        }
+    } else {
+        for (int j = 0; j < n; ++j) {
+            if (threadIdx.x < kLat / 4) quant_x8(rt + (size_t) (ents[j] / kTopK) * 1280 + 512, kLat, xq + j * (kLat / 4), xd + j * (kLat / 32), kLat / 4);
+        }
     }
     __syncthreads();
     const int row = (blockIdx.x % 16) * 256 + threadIdx.x;
@@ -2201,9 +2231,9 @@ __global__ void __launch_bounds__(256) k_exp2v(const uint8_t* __restrict__ pool,
         for (int j = 0; j < 4; ++j) atomicAdd(acc + (size_t) (e / kTopK) * kLat + rg * 16 + q * 4 + j, y[j] * wt);
     }
 }
-/// Waits for the host's share, adds it and applies the latent norm.  One block per token, 256 threads.
-__global__ void k_moe_fin(const float* __restrict__ acc, const HostIn* I, const Ctl* C, const float* __restrict__ n, float* __restrict__ z) {
-    __shared__ float s[8];
+/// Waits for the host's share, adds it (coalesced 16-byte ld.global.cv.v4.f32 PCIe reads) and applies the latent norm.  192 threads/token.
+__global__ void __launch_bounds__(192) k_moe_fin(const float* __restrict__ acc, const HostIn* I, const Ctl* C, const float* __restrict__ n, float* __restrict__ z) {
+    __shared__ float s[6];
     const int t = blockIdx.x, id = threadIdx.x;
     if (id == 0) {
         unsigned long long g0, g1;
@@ -2214,21 +2244,17 @@ __global__ void k_moe_fin(const float* __restrict__ acc, const HostIn* I, const 
         if (t == 0) { tl_mark(2); HostIn* w = (HostIn*) I; w->t_fin0 = g0; w->t_fin1 = g1; }
     }
     __syncthreads();
-    float v[3], a = 0.f;
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        v[j] = acc[t * kLat + j * 256 + id] + *(volatile const float*) &I->y[t][j * 256 + id];
-        a += v[j] * v[j];
-    }
-    a = warp_sum(a);
+    const float4 a4 = ((const float4*) (acc + (size_t) t * kLat))[id];
+    float4 h4;
+    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(h4.x), "=f"(h4.y), "=f"(h4.z), "=f"(h4.w) : "l"(&I->y[t][id * 4]));
+    const float4 v = make_float4(a4.x + h4.x, a4.y + h4.y, a4.z + h4.z, a4.w + h4.w);
+    float a = warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
     if ((id & 31) == 0) s[id >> 5] = a;
     __syncthreads();
-    a = 0.f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) a += s[k];
-    a = rsqrtf(a / kLat + kEps);
-#pragma unroll
-    for (int j = 0; j < 3; ++j) z[t * kLat + j * 256 + id] = v[j] * a * n[j * 256 + id];
+    a = s[0] + s[1] + s[2] + s[3] + s[4] + s[5];
+    const float rs = rsqrtf(a / kLat + kEps);
+    const float4 n4 = ((const float4*) n)[id];
+    ((float4*) (z + (size_t) t * kLat))[id] = make_float4(v.x * rs * n4.x, v.y * rs * n4.y, v.z * rs * n4.z, v.w * rs * n4.w);
 }
 /// NC_FINUP: k_moe_fin and the latent up product in one kernel (decode, T <= 2): every block waits for the host's
 /// share, builds the normed latent rows in shared memory, then takes its rows of the product (as k_gemv2).
