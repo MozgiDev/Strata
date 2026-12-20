@@ -1547,6 +1547,28 @@ __device__ __forceinline__ void store_hu8(float v, uint8_t* __restrict__ hq, flo
     hq[(size_t) entry * kHid + row] = (uint8_t) __float2int_rn(v * inv);
     if ((threadIdx.x & 31) == 0) hd[(size_t) entry * (kHid / 32) + (row >> 5)] = m * (1.f / 255.f);
 }
+/// Untransposes one expert's w2 from host block-column-major (kW2ColBlk) back to VRAM row-major MXFP4 (~8 us on cp stream).
+__global__ void __launch_bounds__(128) k_w2_col_to_row(const uint8_t* __restrict__ col_w2, uint8_t* __restrict__ row_w2) {
+    const int bid = blockIdx.x, s = bid / 128, b = bid % 128, tid = threadIdx.x;
+    const uint8_t* sb = col_w2 + (size_t) bid * kW2ColBlk;
+    const int q = tid >> 5, half = (tid >> 4) & 1, r = tid & 15, rg = s * 8 + q * 2 + half;
+    row_w2[kW1Codes + ((size_t) rg * 128 + b) * 16 + r] = sb[tid];
+    __shared__ __align__(16) uint8_t sm[2048];
+    ((uint4*) sm)[tid] = ((const uint4*) (sb + 128))[tid];
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t blo = sm[(k * 8 + j) * 64 + q * 16 + r];
+            const uint8_t bhi = sm[(k * 8 + 4 + j) * 64 + q * 16 + r];
+            const uint32_t byte = half == 0 ? ((blo & 15u) | ((bhi & 15u) << 4)) : ((blo >> 4) | (bhi & 0xf0u));
+            word |= byte << (8 * j);
+        }
+        ((uint32_t*) (row_w2 + ((size_t) rg * 128 + b) * 256 + k * 64))[r] = word;
+    }
+}
 /// One row's blocks [b0, b1) for N inputs: xq (int8 or uint8 words, ldq words per input, from block 0), xd (scales, ldd per input).
 template <int N, int G, bool XU8>
 __device__ __forceinline__ void exp_rowsQ(const uint8_t* codes, const uint8_t* sc, int CB, int row, int b0, int b1, const int* xq, int ldq,

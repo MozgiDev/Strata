@@ -123,7 +123,8 @@ struct Engine {
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
     float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *att_exp, *ent_w, *rawlin, *qlin;
-    uint8_t *scratch = nullptr, *hq = nullptr; float *hd = nullptr;
+    uint8_t *scratch = nullptr, *hq = nullptr, *w2_tmp = nullptr; float *hd = nullptr;
+    bool w2_col = false;
     int *grp_n = nullptr, *grp_e = nullptr, *grp_slot = nullptr, *grp_cnt = nullptr;   // long windows: the card experts' token groups (k_groups)
     bool commit = false; int head_off = 0;   // commit: the window is a prompt (Ctl::commit); head_off: a window past kHeadRows has its head on the last row only
     int *ent_exp = nullptr, zc_n = 0;
@@ -219,6 +220,7 @@ struct Engine {
         L.push_back({}); L.back().mix = '*'; L.back().ffn = 'E';
         const int Bg = env_int("NC_B_GDP", 8), Bs = env_int("NC_B_SHARED", 8), Bh = env_int("NC_B_HEAD", 6), Ba = env_int("NC_B_ATT", 8),
                   Br = env_int("NC_B_ROUTE", 8), Bu = env_int("NC_B_UP", 8);
+        w2_col = env_int("NC_W2COL", 1) != 0 && !(env_int("NC_EXP", 4) == 3 && env_int("NC_ZC", 0) > 0);
         std::thread ex([&] { load_experts(); });
         { const Entry& x = pk.at("tok_embeddings.weight"); emb.resize((size_t) x.n / 2); pk.read(x, emb.data()); }
         for (size_t b = 0; b < L.size(); ++b) {
@@ -323,6 +325,7 @@ struct Engine {
         const size_t ph_mtp = sz_mix + sz_eh;
         const size_t arena = std::max({ph_gdp, ph_mqa, ph_moe, ph_mtp, sz_logits});
         scratch = dev<uint8_t>(arena);
+        if (w2_col) w2_tmp = dev<uint8_t>(kRec / 2, false);
         // Phase A (GDP): mix | att (GDP) | rawlin | qlin
         mix = (float*) scratch;
         att = (float*) (scratch + sz_mix);
@@ -357,7 +360,7 @@ struct Engine {
         fprintf(stderr, "dense weights %.2f GiB in VRAM (%.1f s)\n", dense_bytes / 1073741824.0, ms_since(t0) / 1e3);
         ex.join();
         fprintf(stderr, "experts loaded (%.1f s, %s)\n", ms_since(t0) / 1e3, pinned ? "pinned" : "not pinned");
-        cpu.reset(new CpuPool(env_int("NC_THREADS", 0)));
+        cpu.reset(new CpuPool(env_int("NC_THREADS", 0), w2_col));
         if (const char* s = getenv("NC_SKIP")) {   // NC_SKIP=threshold[,max per token[,renorm]] e.g. 0.15,2,1
             skip_thr = (float) atof(s); skip_max = kTopK; int mx = 0, rn = 0;
             if (const char* c = strchr(s, ',')) { mx = atoi(c + 1); skip_max = mx; if (const char* c2 = strchr(c + 1, ',')) rn = atoi(c2 + 1); }
@@ -439,6 +442,20 @@ struct Engine {
         std::vector<std::thread> t;
         for (int i = 0; i < 4; ++i) t.emplace_back(rdr);
         for (auto& i : t) i.join();
+        if (w2_col) {
+            const int ne = 29 * kExperts;
+            std::atomic<int> cur{0};
+            std::vector<std::thread> tt;
+            for (int k = 0; k < 6; ++k) tt.emplace_back([&] {
+                uint8_t* tmp = (uint8_t*) _aligned_malloc(kRec / 2, 64);
+                for (int e; (e = cur.fetch_add(16)) < ne;) {
+                    const int e1 = std::min(ne, e + 16);
+                    for (int i = e; i < e1; ++i) transpose_w2(experts + (size_t) i * kRec + kRec / 2, tmp);
+                }
+                _aligned_free(tmp);
+            });
+            for (auto& th : tt) th.join();
+        }
         // a few page-locked slots first: copies of experts that stay pageable go through them (flush)
         n_stage = env_int("NC_STAGE", 4);
         if (n_stage > 0 && cudaHostAlloc((void**) &stage, (size_t) n_stage * kRec, cudaHostAllocDefault) != cudaSuccess) { stage = nullptr; n_stage = 0; cudaGetLastError(); }
@@ -457,6 +474,15 @@ struct Engine {
             }
     }
     const uint8_t* rec(int l, int e) const { return experts + ((size_t) l * kExperts + e) * kRec; }
+    void copy_expert_to_slot(int sl, const uint8_t* src, cudaStream_t stream) {
+        if (!w2_col) {
+            CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec, cudaMemcpyHostToDevice, stream));
+            return;
+        }
+        CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec / 2, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(w2_tmp, src + kRec / 2, kRec / 2, cudaMemcpyHostToDevice, stream));
+        k_w2_col_to_row<<<6 * 128, 128, 0, stream>>>(w2_tmp, pool + (size_t) sl * kRec + kRec / 2);
+    }
     void place() {
         size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
         const size_t keep = (size_t) env_int("NC_VRAM_RESERVE_MIB", 400) << 20;
@@ -504,8 +530,9 @@ struct Engine {
             // the most used experts at the bottom (o is sorted by use): the keys take the top slots first
             const int sl = s;
             hslot[o[(size_t) s].second] = (int16_t) sl; owner[(size_t) sl] = o[(size_t) s].second;
-            CK(cudaMemcpy(pool + (size_t) sl * kRec, experts + (size_t) o[(size_t) s].second * kRec, kRec, cudaMemcpyHostToDevice));
+            copy_expert_to_slot(sl, experts + (size_t) o[(size_t) s].second * kRec, cp);
         }
+        CK(cudaStreamSynchronize(cp));
         CK(cudaMemcpy(slot_tab, hslot, sizeof(int16_t) * n_moe * kExperts, cudaMemcpyHostToDevice));
         dyn_up = env_int("NC_UP", 12); dyn_decay = (float) atof(getenv("NC_DECAY") ? getenv("NC_DECAY") : "0.97");
         // the profile is a prior: the mean expert starts at NC_PRIOR (in uses)
@@ -962,7 +989,7 @@ struct Engine {
             hs[e] = (int16_t) sl; owner[(size_t) sl] = c.second;
             const uint8_t* src = rec(mi, e);
             if (paged) { uint8_t* sp = stage + (size_t) staged++ * kRec; memcpy(sp, src, kRec); src = sp; }
-            if (!nocopy) CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec, cudaMemcpyHostToDevice, cp));
+            if (!nocopy) copy_expert_to_slot(sl, src, cp);
             set_tab(mi * kExperts + e, sl);
             if (scanned) donor_scan(mi);
             ++n; ++n_up;

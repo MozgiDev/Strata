@@ -14,7 +14,13 @@ constexpr int kJobT = 64;  // tokens per host job (computed 4 at a time on the s
 constexpr int kMaxJobs = kExperts + kMaxT * kTopK / kJobT;   // per MoE layer: every expert, plus one more job per kJobT tokens
 constexpr size_t kW1Codes = (size_t) kHid * kLat / 2, kW1Scales = (size_t) kHid * kLat / 32;
 constexpr size_t kRec = 2 * (kW1Codes + kW1Scales);   // 3 342 336
+constexpr size_t kW2ColBlk = 128 + 32 * 64;           // 2 176 bytes per (128-row slice, 32-col block)
 static_assert(kRec == 3342336);
+static_assert(6 * 128 * kW2ColBlk == kRec / 2);
+
+/// Transposes one expert's w2 in-place to block-column-major layout ([6 slices][128 blocks]{sc[128], col[32][64]}).
+/// tmp must hold kRec / 2 bytes.
+void transpose_w2(uint8_t* w2, uint8_t* tmp);
 
 /// One expert and the tokens of the window routed to it.
 struct CpuJob {
@@ -27,7 +33,7 @@ struct CpuJob {
 class CpuPool {
 public:
     /// `threads` workers including the caller; each pinned to its own physical core.
-    explicit CpuPool(int threads);
+    explicit CpuPool(int threads, bool w2_col = false);
     ~CpuPool();
     /// out[t][768] = sum over the jobs of w * expert(x[t]).  x: [T][768].
     void run(const float* x, int T, const CpuJob* jobs, int n, float* out);
