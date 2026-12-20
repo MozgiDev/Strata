@@ -1332,7 +1332,7 @@ __global__ void k_exp2(const uint8_t* __restrict__ pool, const int* __restrict__
 }
 /// Shared experts across the window's tokens: one block group per distinct expert (the first entry that names it), its
 /// weights read and decoded once for the n <= kGrp tokens that chose it.  x: [kGrp][ldx], y[j] for token j of the list.
-constexpr int kGrp = 8, kGrpMax = 16;   // tokens per expert read: the float kernels / the dp4a ones (NC_GRP)
+constexpr int kGrp = 8, kGrpMax = 32;   // tokens per expert read: the float kernels / the dp4a GEMM kernels (NC_GRP)
 #ifndef EXP_UNROLL
 #define EXP_UNROLL 1
 #endif
@@ -1680,7 +1680,7 @@ __global__ void __launch_bounds__(256) k_exp2q(const uint8_t* __restrict__ pool,
 /// k_exp1q with two rows per thread (NC_EXPR2, long windows): each input word read from shared memory serves both rows.
 template <int N, bool XU8>
 __device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* sc, int CB, int r0, int r1, int b0, int b1, const int* xq, int ldq,
-                                           const float* xd, int ldd, float (&y0)[kGrpMax], float (&y1)[kGrpMax]) {
+                                           const float* xd, int ldd, float (&y0)[16], float (&y1)[16]) {
     const uint32_t* c0 = (const uint32_t*) (codes + (size_t) (r0 >> 4) * CB * 256) + (r0 & 15) + b0 * 64;
     const uint32_t* c1 = (const uint32_t*) (codes + (size_t) (r1 >> 4) * CB * 256) + (r1 & 15) + b0 * 64;
     const uint8_t* s0 = sc + (size_t) (r0 >> 4) * CB * 16 + (r0 & 15) + b0 * 16;
@@ -1713,7 +1713,7 @@ __device__ __forceinline__ void exp_rowsQ2(const uint8_t* codes, const uint8_t* 
 }
 template <bool XU8>
 __device__ __forceinline__ void exp_rowsQ2n(const uint8_t* codes, const uint8_t* sc, int CB, int r0, int r1, int b0, int b1, const int* xq, int ldq,
-                                            const float* xd, int ldd, int n, float (&y0)[kGrpMax], float (&y1)[kGrpMax]) {
+                                            const float* xd, int ldd, int n, float (&y0)[16], float (&y1)[16]) {
     if (n <= 2) exp_rowsQ2<2, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
     else if (n <= 4) exp_rowsQ2<4, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
     else if (n <= 6) exp_rowsQ2<6, XU8>(codes, sc, CB, r0, r1, b0, b1, xq, ldq, xd, ldd, y0, y1);
@@ -1738,7 +1738,7 @@ __global__ void __launch_bounds__(256) k_exp1q2(const uint8_t* __restrict__ pool
     __syncthreads();
     const int r0 = (blockIdx.x % 8) * 512 + threadIdx.x, r1 = r0 + 256;
     const uint8_t* p = rec_of(pool, zt, lb, sl);
-    float y0[kGrpMax], y1[kGrpMax];
+    float y0[16], y1[16];
     exp_rowsQ2n<false>(p, p + kW1Codes, 24, r0, r1, 0, 24, xq, kLat / 4, xd, kLat / 32, n, y0, y1);
     for (int j = 0; j < n; ++j) { store_hu8(y0[j], hq, hd, ents[j], r0); store_hu8(y1[j], hq, hd, ents[j], r1); }
 }
@@ -1767,12 +1767,207 @@ __global__ void __launch_bounds__(192) k_exp2q2(const uint8_t* __restrict__ pool
     }
     __syncthreads();
     const uint8_t* p = rec_of(pool, zt, lb, sl) + kRec / 2;
-    float y0[kGrpMax], y1[kGrpMax];
+    float y0[16], y1[16];
     exp_rowsQ2n<true>(p, p + kW1Codes, 128, r0, r1, part * nb, (part + 1) * nb, xq - part * nb * 8, m / 4, xd - part * nb, nb, n, y0, y1);
     for (int j = 0; j < n; ++j) {
         const float wt = ent_w[ents[j]];
         atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + r0, y0[j] * wt);
         atomicAdd(acc + (size_t) (ents[j] / kTopK) * kLat + r1, y1[j] * wt);
+    }
+}
+/// Pre-quantize rt[t][512..1279] once per MoE layer for k_exp1_gemm (avoids redundant per-block re-quantization).
+__global__ void __launch_bounds__(192) k_quant_rt(const float* __restrict__ rt, int* __restrict__ rt_q, float* __restrict__ rt_d) {
+    const int t = blockIdx.x;
+    quant_x8(rt + (size_t) t * 1280 + 512, kLat, rt_q + (size_t) t * (kLat / 4), rt_d + (size_t) t * (kLat / 32), kLat / 4);
+}
+/// 2D register-tiled dp4a GEMM for GPU w1 in prefill (T > 4, groups of up to 32 tokens):
+/// 128 threads = 16 row-lanes x 8 token-tiles, each thread computes 4 rows x 4 tokens = 16 accumulators (zero spills, 3.5 KiB smem).
+__global__ void __launch_bounds__(128) k_exp1_gemm(const uint8_t* __restrict__ pool, const int* __restrict__ rt_q, const float* __restrict__ rt_d,
+                                                   uint8_t* __restrict__ hq, float* __restrict__ hd,
+                                                   const uint8_t* const* zt, int lb, const int* grp_n, const int* grp_e,
+                                                   const int* grp_slot, const int* grp_cnt) {
+    const int g = blockIdx.x >> 6;
+    if (g >= *grp_cnt) return;
+    const int n = grp_n[g], sl = grp_slot[g], rbase = (blockIdx.x & 63) << 6;
+    const int tid = threadIdx.x, rl = tid & 15, tl = tid >> 4;
+    __shared__ int s_ents[32];
+    __shared__ union { int2 w[4][64]; float out[8][64]; } sm;
+    __shared__ float s_sc[64];
+    __shared__ int2 s_x[4][32];
+    __shared__ float s_xd[32];
+    if (tid < n) s_ents[tid] = grp_e[g * kGrpMax + tid];
+    __syncthreads();
+    const uint8_t* p = rec_of(pool, zt, lb, sl);
+    const uint8_t* sc_base = p + kW1Codes;
+    float y[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) y[i][j] = 0.f;
+    const int x_t = tid >> 2, x_k = tid & 3;
+    const int x_tok = x_t < n ? s_ents[x_t] / kTopK : 0;
+    const int w_row = tid & 63, w_k2 = tid >> 6;
+    const int w_rg = (rbase + w_row) >> 4, w_lr = w_row & 15;
+    const uint32_t* w_c = (const uint32_t*) (p + (size_t) w_rg * 24 * 256) + w_lr;
+    const uint8_t* w_s = sc_base + (size_t) w_rg * 24 * 16 + w_lr;
+    for (int b = 0; b < 24; ++b, w_c += 64, w_s += 16) {
+        if (x_t < n) {
+            s_x[x_k][x_t] = __ldg((const int2*) (rt_q + (size_t) x_tok * (kLat / 4) + b * 8 + x_k * 2));
+            if (x_k == 0) s_xd[x_t] = __ldg(rt_d + (size_t) x_tok * (kLat / 32) + b);
+        } else {
+            s_x[x_k][x_t] = make_int2(0, 0);
+            if (x_k == 0) s_xd[x_t] = 0.f;
+        }
+        sm.w[w_k2 * 2 + 0][w_row] = mx4_int8(__ldg(w_c + (w_k2 * 2 + 0) * 16));
+        sm.w[w_k2 * 2 + 1][w_row] = mx4_int8(__ldg(w_c + (w_k2 * 2 + 1) * 16));
+        if (w_k2 == 0) s_sc[w_row] = __uint_as_float((uint32_t) __ldg(w_s) << 23) * 0.5f;
+        __syncthreads();
+        if (tl * 4 < n) {
+            int a[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) a[i][j] = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int2 w0 = sm.w[k][rl], w1 = sm.w[k][rl + 16], w2 = sm.w[k][rl + 32], w3 = sm.w[k][rl + 48];
+                const int2 x0 = s_x[k][tl * 4 + 0], x1 = s_x[k][tl * 4 + 1], x2 = s_x[k][tl * 4 + 2], x3 = s_x[k][tl * 4 + 3];
+                a[0][0] = __dp4a(w0.x, x0.x, __dp4a(w0.y, x0.y, a[0][0]));
+                a[0][1] = __dp4a(w0.x, x1.x, __dp4a(w0.y, x1.y, a[0][1]));
+                a[0][2] = __dp4a(w0.x, x2.x, __dp4a(w0.y, x2.y, a[0][2]));
+                a[0][3] = __dp4a(w0.x, x3.x, __dp4a(w0.y, x3.y, a[0][3]));
+                a[1][0] = __dp4a(w1.x, x0.x, __dp4a(w1.y, x0.y, a[1][0]));
+                a[1][1] = __dp4a(w1.x, x1.x, __dp4a(w1.y, x1.y, a[1][1]));
+                a[1][2] = __dp4a(w1.x, x2.x, __dp4a(w1.y, x2.y, a[1][2]));
+                a[1][3] = __dp4a(w1.x, x3.x, __dp4a(w1.y, x3.y, a[1][3]));
+                a[2][0] = __dp4a(w2.x, x0.x, __dp4a(w2.y, x0.y, a[2][0]));
+                a[2][1] = __dp4a(w2.x, x1.x, __dp4a(w2.y, x1.y, a[2][1]));
+                a[2][2] = __dp4a(w2.x, x2.x, __dp4a(w2.y, x2.y, a[2][2]));
+                a[2][3] = __dp4a(w2.x, x3.x, __dp4a(w2.y, x3.y, a[2][3]));
+                a[3][0] = __dp4a(w3.x, x0.x, __dp4a(w3.y, x0.y, a[3][0]));
+                a[3][1] = __dp4a(w3.x, x1.x, __dp4a(w3.y, x1.y, a[3][1]));
+                a[3][2] = __dp4a(w3.x, x2.x, __dp4a(w3.y, x2.y, a[3][2]));
+                a[3][3] = __dp4a(w3.x, x3.x, __dp4a(w3.y, x3.y, a[3][3]));
+            }
+            const float ws[4] = {s_sc[rl], s_sc[rl + 16], s_sc[rl + 32], s_sc[rl + 48]};
+            const float xd[4] = {s_xd[tl * 4 + 0], s_xd[tl * 4 + 1], s_xd[tl * 4 + 2], s_xd[tl * 4 + 3]};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) y[i][j] = fmaf((float) a[i][j], ws[i] * xd[j], y[i][j]);
+        }
+        __syncthreads();
+    }
+    // Transpose 4 passes of 8 tokens x 64 rows through sm.out so each warp quantizes 32 consecutive rows via store_hu8
+    const int wp = tid >> 5, lane = tid & 31;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        sm.out[tl][rl +  0] = y[0][u];
+        sm.out[tl][rl + 16] = y[1][u];
+        sm.out[tl][rl + 32] = y[2][u];
+        sm.out[tl][rl + 48] = y[3][u];
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = p * 4 + wp, tl_o = idx >> 1, hr = idx & 1, tj = tl_o * 4 + u;
+            if (tj < n) store_hu8(sm.out[tl_o][hr * 32 + lane], hq, hd, s_ents[tj], rbase + hr * 32 + lane);
+        }
+        __syncthreads();
+    }
+}
+/// 2D register-tiled dp4a.s32.u32 GEMM for GPU w2 in prefill (T > 4, groups of up to 32 tokens):
+/// 128 threads = 16 row-lanes x 8 token-tiles, 2 K-parts (64 col-blocks each -> half the atomicAdds of k_exp2q2).
+constexpr int kE2GemmParts = 2;
+__global__ void __launch_bounds__(128) k_exp2_gemm(const uint8_t* __restrict__ pool, const float* __restrict__ ent_w,
+                                                   const uint8_t* __restrict__ hq, const float* __restrict__ hd, float* __restrict__ acc,
+                                                   const uint8_t* const* zt, int lb, const int* grp_n, const int* grp_e,
+                                                   const int* grp_slot, const int* grp_cnt) {
+    constexpr int per = 12 * kE2GemmParts, nb = 128 / kE2GemmParts;
+    const int g = blockIdx.x / per, z = blockIdx.x % per;
+    if (g >= *grp_cnt) return;
+    const int n = grp_n[g], sl = grp_slot[g], part = z / 12, rbase = (z % 12) << 6;
+    const int tid = threadIdx.x, rl = tid & 15, tl = tid >> 4;
+    __shared__ int s_ents[32];
+    __shared__ int2 s_w[4][64];
+    __shared__ float s_sc[64];
+    __shared__ int2 s_x[4][32];
+    __shared__ float s_xd[32];
+    if (tid < n) s_ents[tid] = grp_e[g * kGrpMax + tid];
+    __syncthreads();
+    const uint8_t* p = rec_of(pool, zt, lb, sl) + kRec / 2;
+    const uint8_t* sc_base = p + kW1Codes;
+    float y[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) y[i][j] = 0.f;
+    const int x_t = tid >> 2, x_k = tid & 3;
+    const int x_ent = x_t < n ? s_ents[x_t] : 0;
+    const int w_row = tid & 63, w_k2 = tid >> 6;
+    const int w_rg = (rbase + w_row) >> 4, w_lr = w_row & 15;
+    const int b0 = part * nb, b1 = b0 + nb;
+    const uint32_t* w_c = (const uint32_t*) (p + (size_t) w_rg * 128 * 256) + b0 * 64 + w_lr;
+    const uint8_t* w_s = sc_base + (size_t) w_rg * 128 * 16 + b0 * 16 + w_lr;
+    for (int b = b0; b < b1; ++b, w_c += 64, w_s += 16) {
+        if (x_t < n) {
+            s_x[x_k][x_t] = __ldg((const int2*) (hq + (size_t) x_ent * kHid + b * 32 + x_k * 8));
+            if (x_k == 0) s_xd[x_t] = __ldg(hd + (size_t) x_ent * (kHid / 32) + b);
+        } else {
+            s_x[x_k][x_t] = make_int2(0, 0);
+            if (x_k == 0) s_xd[x_t] = 0.f;
+        }
+        s_w[w_k2 * 2 + 0][w_row] = mx4_int8(__ldg(w_c + (w_k2 * 2 + 0) * 16));
+        s_w[w_k2 * 2 + 1][w_row] = mx4_int8(__ldg(w_c + (w_k2 * 2 + 1) * 16));
+        if (w_k2 == 0) s_sc[w_row] = __uint_as_float((uint32_t) __ldg(w_s) << 23) * 0.5f;
+        __syncthreads();
+        if (tl * 4 < n) {
+            int a[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) a[i][j] = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int2 w0 = s_w[k][rl], w1 = s_w[k][rl + 16], w2 = s_w[k][rl + 32], w3 = s_w[k][rl + 48];
+                const int2 x0 = s_x[k][tl * 4 + 0], x1 = s_x[k][tl * 4 + 1], x2 = s_x[k][tl * 4 + 2], x3 = s_x[k][tl * 4 + 3];
+                a[0][0] = dp4a_su(w0.x, (uint32_t) x0.x, dp4a_su(w0.y, (uint32_t) x0.y, a[0][0]));
+                a[0][1] = dp4a_su(w0.x, (uint32_t) x1.x, dp4a_su(w0.y, (uint32_t) x1.y, a[0][1]));
+                a[0][2] = dp4a_su(w0.x, (uint32_t) x2.x, dp4a_su(w0.y, (uint32_t) x2.y, a[0][2]));
+                a[0][3] = dp4a_su(w0.x, (uint32_t) x3.x, dp4a_su(w0.y, (uint32_t) x3.y, a[0][3]));
+                a[1][0] = dp4a_su(w1.x, (uint32_t) x0.x, dp4a_su(w1.y, (uint32_t) x0.y, a[1][0]));
+                a[1][1] = dp4a_su(w1.x, (uint32_t) x1.x, dp4a_su(w1.y, (uint32_t) x1.y, a[1][1]));
+                a[1][2] = dp4a_su(w1.x, (uint32_t) x2.x, dp4a_su(w1.y, (uint32_t) x2.y, a[1][2]));
+                a[1][3] = dp4a_su(w1.x, (uint32_t) x3.x, dp4a_su(w1.y, (uint32_t) x3.y, a[1][3]));
+                a[2][0] = dp4a_su(w2.x, (uint32_t) x0.x, dp4a_su(w2.y, (uint32_t) x0.y, a[2][0]));
+                a[2][1] = dp4a_su(w2.x, (uint32_t) x1.x, dp4a_su(w2.y, (uint32_t) x1.y, a[2][1]));
+                a[2][2] = dp4a_su(w2.x, (uint32_t) x2.x, dp4a_su(w2.y, (uint32_t) x2.y, a[2][2]));
+                a[2][3] = dp4a_su(w2.x, (uint32_t) x3.x, dp4a_su(w2.y, (uint32_t) x3.y, a[2][3]));
+                a[3][0] = dp4a_su(w3.x, (uint32_t) x0.x, dp4a_su(w3.y, (uint32_t) x0.y, a[3][0]));
+                a[3][1] = dp4a_su(w3.x, (uint32_t) x1.x, dp4a_su(w3.y, (uint32_t) x1.y, a[3][1]));
+                a[3][2] = dp4a_su(w3.x, (uint32_t) x2.x, dp4a_su(w3.y, (uint32_t) x2.y, a[3][2]));
+                a[3][3] = dp4a_su(w3.x, (uint32_t) x3.x, dp4a_su(w3.y, (uint32_t) x3.y, a[3][3]));
+            }
+            const float ws[4] = {s_sc[rl], s_sc[rl + 16], s_sc[rl + 32], s_sc[rl + 48]};
+            const float xd[4] = {s_xd[tl * 4 + 0], s_xd[tl * 4 + 1], s_xd[tl * 4 + 2], s_xd[tl * 4 + 3]};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) y[i][j] = fmaf((float) a[i][j], ws[i] * xd[j], y[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = tl * 4 + j;
+        if (t < n) {
+            const int e = s_ents[t], tok = e / kTopK;
+            const float wt = ent_w[e];
+            float* dst = acc + (size_t) tok * kLat + rbase + rl;
+            atomicAdd(dst +  0, y[0][j] * wt);
+            atomicAdd(dst + 16, y[1][j] * wt);
+            atomicAdd(dst + 32, y[2][j] * wt);
+            atomicAdd(dst + 48, y[3][j] * wt);
+        }
     }
 }
 /// Version 2 of the expert kernels: one warp per group of 16 rows, each lane reads 16 bytes of codes per step.
