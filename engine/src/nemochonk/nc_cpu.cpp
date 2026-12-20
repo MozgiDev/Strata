@@ -82,35 +82,39 @@ inline void pf_block(const uint8_t* sb, uint32_t m) {
     }
 }
 
-/// Compact precomputed sparse VBMI+VNNI plan for one expert job with nt >= 2 (built once at end of w1, shared by all 6 slices).
+/// Per-32-col-block metadata padded to 64 B so parallel up(j, c) tasks never false-share cache lines.
+struct alignas(64) BlockMeta {
+    uint32_t umask;
+    uint8_t ngrp;                   // number of active 4-col groups (0..8)
+    uint8_t pad[3];
+    uint8_t lc[32];                 // active column indices, padded to 4*ngrp
+};
+/// Compact precomputed sparse VBMI+VNNI plan for one expert job with nt >= 2 (built in parallel per w1 task, shared by all 6 slices).
 struct VnniPlan {
-    uint32_t umask[128];
-    uint8_t ngrp[128];              // number of active 4-col groups (0..8)
-    uint8_t lc[128][32];            // active column indices, padded to 4*ngrp
-    uint32_t pa_off[128];           // compact offset into pa[] for block b
+    BlockMeta bm[128];
     alignas(64) uint32_t pa[128 * 8 * kJobT];
 };
 
-void build_vnni_plan(const Act2U8* a, int nt, VnniPlan& P) {
-    uint32_t off = 0;
-    for (int b = 0; b < 128; ++b) {
+void build_vnni_plan_range(const Act2U8* a, int nt, int b0, int b1, VnniPlan& P) {
+    for (int b = b0; b < b1; ++b) {
+        BlockMeta& M = P.bm[b];
         uint32_t u = 0;
         for (int t = 0; t < nt; ++t) u |= a[t].m[b];
-        P.umask[b] = u;
-        if (!u) { P.ngrp[b] = 0; P.pa_off[b] = off; continue; }
+        M.umask = u;
+        if (!u) { M.ngrp = 0; continue; }
         int na = 0;
         uint32_t tmp = u;
-        while (tmp) { P.lc[b][na++] = (uint8_t) _tzcnt_u32(tmp); tmp &= tmp - 1; }
+        while (tmp) { M.lc[na++] = (uint8_t) _tzcnt_u32(tmp); tmp &= tmp - 1; }
         const int ng = (na + 3) >> 2;
-        P.ngrp[b] = (uint8_t) ng;
-        P.pa_off[b] = off;
-        for (int i = na; i < ng * 4; ++i) P.lc[b][i] = P.lc[b][0];
+        M.ngrp = (uint8_t) ng;
+        for (int i = na; i < ng * 4; ++i) M.lc[i] = M.lc[0];
+        uint32_t* bpa = P.pa + (size_t) b * 8 * nt;
         for (int k = 0; k < ng; ++k) {
-            const int i0 = k * 4, c0 = b * 32 + P.lc[b][i0];
-            const int c1 = i0 + 1 < na ? b * 32 + P.lc[b][i0 + 1] : -1;
-            const int c2 = i0 + 2 < na ? b * 32 + P.lc[b][i0 + 2] : -1;
-            const int c3 = i0 + 3 < na ? b * 32 + P.lc[b][i0 + 3] : -1;
-            uint32_t* dst = P.pa + off + (size_t) k * nt;
+            const int i0 = k * 4, c0 = b * 32 + M.lc[i0];
+            const int c1 = i0 + 1 < na ? b * 32 + M.lc[i0 + 1] : -1;
+            const int c2 = i0 + 2 < na ? b * 32 + M.lc[i0 + 2] : -1;
+            const int c3 = i0 + 3 < na ? b * 32 + M.lc[i0 + 3] : -1;
+            uint32_t* dst = bpa + (size_t) k * nt;
             for (int t = 0; t < nt; ++t) {
                 const uint8_t* q = a[t].q;
                 uint32_t v = (uint32_t) q[c0];
@@ -120,7 +124,6 @@ void build_vnni_plan(const Act2U8* a, int nt, VnniPlan& P) {
                 dst[t] = v;
             }
         }
-        off += (uint32_t) (ng * nt);
     }
 }
 
@@ -168,18 +171,18 @@ void down_slice_vnni_small(const uint8_t* __restrict base, const Act2U8* __restr
     const __m512i tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kTabS8));
     const __m512i tr = _mm512_load_si512(kTrans4x16);
     const __m512i lo4 = _mm512_set1_epi8(15);
-    constexpr int PF = NT <= 2 ? 4 : 2;
-    for (int p = 0; p < PF; ++p) pf_block(base + (size_t) p * kW2ColBlk, P.umask[p]);
+    constexpr int PF = NT <= 2 ? 4 : 3;
+    for (int p = 0; p < PF; ++p) pf_block(base + (size_t) p * kW2ColBlk, P.bm[p].umask);
     alignas(64) float yt[NT][128];
     memset(yt, 0, sizeof yt);
     for (int b = 0; b < 128; ++b) {
-        if (b + PF < 128) pf_block(base + (size_t) (b + PF) * kW2ColBlk, P.umask[b + PF]);
-        const int ng = P.ngrp[b];
+        if (b + PF < 128) pf_block(base + (size_t) (b + PF) * kW2ColBlk, P.bm[b + PF].umask);
+        const int ng = P.bm[b].ngrp;
         if (!ng) continue;
         const uint8_t* sb = base + (size_t) b * kW2ColBlk;
         const uint8_t* cols = sb + 128;
-        const uint8_t* lcs = P.lc[b];
-        const uint32_t* pbase = P.pa + P.pa_off[b];
+        const uint8_t* lcs = P.bm[b].lc;
+        const uint32_t* pbase = P.pa + (size_t) b * 8 * NT;
         for (int q = 0; q < 4; ++q) {
             __m512i alo[NT], ahi[NT];
             for (int t = 0; t < NT; ++t) { alo[t] = _mm512_setzero_si512(); ahi[t] = _mm512_setzero_si512(); }
@@ -240,19 +243,18 @@ void down_slice_vnni_large(const uint8_t* __restrict base, const Act2U8* __restr
     const __m512i tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kTabS8));
     const __m512i tr = _mm512_load_si512(kTrans4x16);
     const __m512i lo4 = _mm512_set1_epi8(15);
+    constexpr int PF = 3;
+    for (int p = 0; p < PF; ++p) pf_block(base + (size_t) p * kW2ColBlk, P.bm[p].umask);
     alignas(64) float yt[kJobT][128];
     memset(yt, 0, sizeof(float) * (size_t) nt * 128);
     for (int b = 0; b < 128; ++b) {
-        const int ng = P.ngrp[b];
+        if (b + PF < 128) pf_block(base + (size_t) (b + PF) * kW2ColBlk, P.bm[b + PF].umask);
+        const int ng = P.bm[b].ngrp;
         if (!ng) continue;
         const uint8_t* sb = base + (size_t) b * kW2ColBlk;
-        if (b + 1 < 128 && P.ngrp[b + 1]) {
-            _mm_prefetch((const char*) (sb + kW2ColBlk), _MM_HINT_T0);
-            _mm_prefetch((const char*) (sb + kW2ColBlk + 64), _MM_HINT_T0);
-        }
         const uint8_t* cols = sb + 128;
-        const uint8_t* lcs = P.lc[b];
-        const uint32_t* pbase = P.pa + P.pa_off[b];
+        const uint8_t* lcs = P.bm[b].lc;
+        const uint32_t* pbase = P.pa + (size_t) b * 8 * nt;
         for (int q = 0; q < 4; ++q) {
             __m512i wl[8], wh[8];
             for (int k = 0; k < ng; ++k) {
@@ -384,7 +386,10 @@ inline __m512 crelu2(__m512 x) {
     p = _mm512_mul_ps(p, f);
     const __m512 e2 = _mm512_scalef_ps(_mm512_set1_ps(1.f), n);
     const __m512 em1 = _mm512_fmadd_ps(p, e2, _mm512_sub_ps(e2, _mm512_set1_ps(1.f)));   // e^(x/8) - 1
-    const __m512 t = _mm512_mul_ps(_mm512_set1_ps(16.f), _mm512_div_ps(em1, _mm512_add_ps(em1, _mm512_set1_ps(2.f))));
+    const __m512 den = _mm512_add_ps(em1, _mm512_set1_ps(2.f));
+    __m512 r = _mm512_rcp14_ps(den);
+    r = _mm512_mul_ps(r, _mm512_fnmadd_ps(den, r, _mm512_set1_ps(2.f)));   // 1 NR step -> 24-bit exact
+    const __m512 t = _mm512_mul_ps(_mm512_set1_ps(16.f), _mm512_mul_ps(em1, r));
     return _mm512_mul_ps(t, t);
 }
 
@@ -393,6 +398,7 @@ constexpr int kC1 = 16, kC2 = 4;                  // groups per task
 constexpr int kT1 = kG1 / kC1, kT2 = kG2 / kC2, kT2Col = 6;
 
 struct alignas(64) Slot {                         // one job's intermediate state: its rows in the shared pool
+    Act1* la = nullptr;
     Act2* a2 = nullptr;
     Act2U8* a2u = nullptr;
     VnniPlan* plan = nullptr;
@@ -453,11 +459,13 @@ struct CpuPool::Impl {
     uint32_t epoch = 0;
 
     bool w2_col = false;
-    // the jobs' intermediate rows: either Act2 (legacy dense w2) or Act2U8 + VnniPlan (sparse block-column w2)
+    // the jobs' intermediate rows: contiguous Act1 copies + either Act2 (legacy dense w2) or Act2U8 + VnniPlan (sparse block-column w2)
+    Act1* lapool = nullptr;
     Act2* a2pool = nullptr;
     Act2U8* a2upool = nullptr;
     std::unique_ptr<VnniPlan[]> plans;
     explicit Impl(bool wc) : slot(new Slot[kMaxJobs]), a1(new Act1[kMaxT]), w2_col(wc) {
+        lapool = new Act1[(size_t) kMaxT * kTopK];
         if (w2_col) {
             a2upool = new Act2U8[(size_t) kMaxT * kTopK];
             plans.reset(new VnniPlan[kMaxJobs]);
@@ -466,6 +474,7 @@ struct CpuPool::Impl {
         }
     }
     ~Impl() {
+        delete[] lapool;
         delete[] a2pool;
         delete[] a2upool;
     }
@@ -527,14 +536,14 @@ struct CpuPool::Impl {
                     else up_pair_col<2, true, false>(J, S, nullptr, 0, g);
                 }
             } else {
-                Act1 la[kJobT];
-                for (int t = 0; t < J.nt; ++t) la[t] = a1[J.tok[t]];
+                const Act1* la = S.la;
                 for (int g = c * kC1; g < (c + 1) * kC1; g += 2) {
                     up_pair_n<true, true>(J, S, la, 0, std::min(8, J.nt), g);
                     for (int t0 = 8; t0 < J.nt; t0 += 8)
                         up_pair_n<false, true>(J, S, la + t0, t0, std::min(8, J.nt - t0), g);
                 }
             }
+            if (J.nt >= 2) build_vnni_plan_range(S.a2u, J.nt, c * (kC1 / 2), (c + 1) * (kC1 / 2), *S.plan);
         } else {
             if (J.nt <= 2) {
                 for (int g = c * kC1; g < (c + 1) * kC1; g += 2) {
@@ -542,8 +551,7 @@ struct CpuPool::Impl {
                     else up_pair<2, true, false>(J, S, nullptr, 0, g);
                 }
             } else {
-                Act1 la[kJobT];
-                for (int t = 0; t < J.nt; ++t) la[t] = a1[J.tok[t]];
+                const Act1* la = S.la;
                 for (int g = c * kC1; g < (c + 1) * kC1; g += 2) {
                     up_pair_n<true, false>(J, S, la, 0, std::min(8, J.nt), g);
                     for (int t0 = 8; t0 < J.nt; t0 += 8)
@@ -551,10 +559,8 @@ struct CpuPool::Impl {
                 }
             }
         }
-        if (S.left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (w2_col && J.nt >= 2) build_vnni_plan(S.a2u, J.nt, *S.plan);
+        if (S.left.fetch_sub(1, std::memory_order_acq_rel) == 1)
             S.ready.store(1, std::memory_order_release);
-        }
     }
     void down_col(int j, int s, Worker& W) {
         const CpuJob& J = jobs[j];
@@ -629,12 +635,35 @@ struct CpuPool::Impl {
                 }
             return;
         }
-        if (i < n * kT1) {
-            up(i / kT1, i % kT1);
+        // Interleave up + down in batches of 8 jobs when n >= 24 (prefill) so Act2U8 + VnniPlan stay L3-hot;
+        // for small n (decode), run all up before down so workers never spin on S.ready.
+        if (n < 24) {
+            if (i < n * kT1) {
+                up(i / kT1, i % kT1);
+            } else {
+                const int d = i - n * kT1;
+                if (w2_col) down_col(d / kT2Col, d % kT2Col, W);
+                else down(d / kT2, d % kT2, W);
+            }
+            return;
+        }
+        constexpr int kBatch = 8;
+        const int t2 = w2_col ? kT2Col : kT2, per = kT1 + t2;
+        const int nb = n / kBatch;   // fold tiny remainder (< kBatch) into the last batch when < 4, else own batch
+        const int full_end = (n - nb * kBatch < 4 ? nb - 1 : nb) * kBatch;
+        int j0, m, rem;
+        if (i < full_end * per) {
+            const int bidx = i / (kBatch * per);
+            j0 = bidx * kBatch; m = kBatch; rem = i - bidx * kBatch * per;
         } else {
-            i -= n * kT1;
-            if (w2_col) down_col(i / kT2Col, i % kT2Col, W);
-            else down(i / kT2, i % kT2, W);
+            j0 = full_end; m = n - full_end; rem = i - full_end * per;
+        }
+        if (rem < m * kT1) {
+            up(j0 + rem / kT1, rem % kT1);
+        } else {
+            const int d = rem - m * kT1;
+            if (w2_col) down_col(j0 + d / kT2Col, d % kT2Col, W);
+            else down(j0 + d / kT2, d % kT2, W);
         }
     }
     /// Claims tasks of batch `ep` until there are none left.  A late worker's claim fails on the epoch.
@@ -736,6 +765,11 @@ void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) 
     if (n <= 0) { memset(out, 0, sizeof(float) * (size_t) T * kLat); return; }
     for (int t = 0; t < T; ++t) quant<kLat>(x + (size_t) t * kLat, P.a1[t]);
     for (int j = 0, off = 0; j < n; ++j) {
+        if (jobs[j].nt >= 3) {
+            Act1* dst = P.lapool + off;
+            for (int t = 0; t < jobs[j].nt; ++t) dst[t] = P.a1[jobs[j].tok[t]];
+            P.slot[j].la = dst;
+        }
         if (P.w2_col) {
             P.slot[j].a2u = P.a2upool + off;
             P.slot[j].plan = &P.plans[j];
