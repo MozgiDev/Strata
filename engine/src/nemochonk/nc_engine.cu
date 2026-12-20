@@ -896,9 +896,10 @@ struct Engine {
         }
         if (dyn_up && slots) {
             adapt(mi, T);
-            // NC_UP_EARLY=k: a share of the copies after every k-th layer, so that they spread over the step
-            static const int early = env_int("NC_UP_EARLY", 0);
-            if (early > 0 && mi < n_moe - 1 && (mi + 1) % early == 0) flush((dyn_up * early + n_moe - 2) / (n_moe - 1));
+            // NC_UP_EARLY=k: flush completed layers (< mi) every k layers so H2D copies overlap with trunk compute
+            static const int early = env_int("NC_UP_EARLY", 14);
+            if (early > 0 && T <= kHeadRows && mi > 0 && mi < n_moe - 2 && (mi + 1) % early == 0)
+                flush((dyn_up * early + n_moe - 2) / (n_moe - 1), mi - 1);
         }
     }
     /// the ring is safe: each step waits for the last step's copies, and a step makes far fewer than 65536 updates
@@ -921,7 +922,8 @@ struct Engine {
     /// After the last MoE layer of a step, while the card computes the head: the best candidates replace the least used
     /// resident experts of their layer that this step did not use.  The copies share PCIe with nothing then.
     static bool env_xl() { static const bool x = env_int("NC_XL", 1) != 0; return x; }
-    void flush(int budget = -1) {
+    int staged_step = 0;
+    void flush(int budget = -1, int max_layer = 999) {
         if (budget < 0) budget = dyn_up;
         static const int xfirst = env_int("NC_XL_FIRST", 1);   // the candidates of the layers where the card waits go first
         for (auto& c : pend) {
@@ -936,6 +938,7 @@ struct Engine {
         static const float xw = (float) env_int("NC_XL_W", 300), xm = (float) env_int("NC_XL_MARGIN", 80);
         static const int xmin = env_int("NC_XL_MIN", 16), xcw = env_int("NC_XL_CW", 15);
         static const float xlam = (float) env_int("NC_XL_LAMBDA", 100) / 100.f;
+        const int lim_L = std::min(n_moe - 1, max_layer);
         int dmin[32], dres[32];
         auto donor_scan = [&](int L) {
             const float* sc = score.data() + (size_t) L * kExperts; const int16_t* hs = hslot + (size_t) L * kExperts;
@@ -945,12 +948,15 @@ struct Engine {
             dmin[L] = v; dres[L] = r;
         };
         bool scanned = false;
-        int n = 0, staged = 0;
+        int n = 0;
+        std::vector<int> untrans;
+        std::vector<std::pair<float, int>> keep;
         for (auto& c : pend) {
-            if (n >= budget) break;
             const int mi = c.second / kExperts, e = c.second % kExperts;
+            if (mi > lim_L) { keep.push_back(c); continue; }
+            if (n >= budget) continue;
             const bool paged = ((size_t) c.second + 1) * kRec > reg_end;   // pageable: through a staging slot
-            if (paged && staged >= n_stage) continue;
+            if (paged && staged_step >= n_stage) continue;
             const float* sc = score.data() + (size_t) mi * kExperts; int16_t* hs = hslot + (size_t) mi * kExperts;
             const uint8_t* u = used_now.data() + (size_t) mi * kExperts;
             int sl;
@@ -963,8 +969,8 @@ struct Engine {
                 auto critical = [&](int L) { return xmode ? lay_cwait[L] > (float) xcw : lay_ema[L] > xw; };
                 auto donor = [&](int L) { return xmode ? lay_win[L] - lay_ema[L] > xm && lay_cwait[L] < 5.f : lay_ema[L] < xw - xm; };
                 if (xl && critical(mi)) {
-                    if (!scanned) { for (int L = 0; L < n_moe; ++L) donor_scan(L); scanned = true; }
-                    for (int L = 0; L < n_moe; ++L) {
+                    if (!scanned) { for (int L = 0; L <= lim_L; ++L) donor_scan(L); scanned = true; }
+                    for (int L = 0; L <= lim_L; ++L) {
                         if (L == mi || dmin[L] < 0 || dres[L] <= xmin || !donor(L)) continue;
                         const float s = score[(size_t) L * kExperts + dmin[L]];
                         if (dl < 0 || s < score[(size_t) dl * kExperts + dmin[dl]]) dl = L;
@@ -988,13 +994,21 @@ struct Engine {
             }
             hs[e] = (int16_t) sl; owner[(size_t) sl] = c.second;
             const uint8_t* src = rec(mi, e);
-            if (paged) { uint8_t* sp = stage + (size_t) staged++ * kRec; memcpy(sp, src, kRec); src = sp; }
-            if (!nocopy) copy_expert_to_slot(sl, src, cp);
+            if (paged) { uint8_t* sp = stage + (size_t) staged_step++ * kRec; memcpy(sp, src, kRec); src = sp; }
+            if (!nocopy) {
+                // Queue pure H2D DMA transfers back-to-back first; untranspose w2 on GPU after all H2D complete.
+                CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec, cudaMemcpyHostToDevice, cp));
+                if (w2_col) untrans.push_back(sl);
+            }
             set_tab(mi * kExperts + e, sl);
             if (scanned) donor_scan(mi);
             ++n; ++n_up;
         }
-        pend.clear();
+        for (int sl : untrans) {
+            CK(cudaMemcpyAsync(w2_tmp, pool + (size_t) sl * kRec + kRec / 2, kRec / 2, cudaMemcpyDeviceToDevice, cp));
+            k_w2_col_to_row<<<6 * 128, 128, 0, cp>>>(w2_tmp, pool + (size_t) sl * kRec + kRec / 2);
+        }
+        pend.swap(keep);
     }
     void finish() {
         const auto a = Clock::now();
@@ -1049,11 +1063,12 @@ struct Engine {
         }
         if (dyn_up && slots) {
             const auto f0 = Clock::now();
-            static const int early = env_int("NC_UP_EARLY", 0);
+            static const int early = env_int("NC_UP_EARLY", 14);
             // a long window: NC_UP_LONG copies per 16 rows (the cache follows a long prompt's topic as often as before)
             static const int up_long = env_int("NC_UP_LONG", 24);
             const int budget = T > kHeadRows ? up_long * ((T + 15) / 16) : dyn_up;
-            flush(early > 0 ? std::max(0, budget - (int) (n_up - up_at_step)) : budget);
+            flush(early > 0 && T <= kHeadRows ? std::max(0, budget - (int) (n_up - up_at_step)) : budget);
+            staged_step = 0;
             std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
             t_flush += ms_since(f0);
         }
