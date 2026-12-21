@@ -1344,6 +1344,141 @@ __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __r
     }
     o[h * 256 + i] = v / tot;
 }
+/// Parallel batched k_att1q<4> for B concurrent decode slots (kv8=true): grid = B * NB (B * 16 blocks).
+template <int SUB>
+__global__ void __launch_bounds__(256) k_att1q_b(const float* __restrict__ qr, int ldr, BatchKvPtrs kp,
+                                                 const int* __restrict__ sels, const Ctl* C_b, float* __restrict__ parts) {
+    constexpr int NB = kTopAtt / (kAttChunk * SUB), KL = 68;
+    const int id = threadIdx.x, w = id >> 5, l = id & 31, c = blockIdx.x % NB, t = blockIdx.x / NB;
+    const int nk = C_b[t].pos + 1, n = min(nk, kTopAtt);
+    const int* sel = nk > kTopAtt ? sels + (size_t) t * kTopAtt : nullptr;
+    const int base = c * kAttChunk * SUB;
+    if (base >= n) return;
+    const int8_t* K = (const int8_t*) kp.base[t];
+    const int8_t* V = K + 256;
+    __shared__ __align__(16) int qq[16 * 64];
+    __shared__ __align__(16) uint32_t pq[16][8];
+    __shared__ float qsc[16], ksc[kAttChunk], vsc[kAttChunk], al[16], psc[16];
+    __shared__ __align__(16) int kk[kAttChunk * KL];
+    __shared__ __align__(16) int vv[kAttChunk * 64];
+    {
+        const int h = id >> 4, part = id & 15;
+        const float* q = qr + (size_t) t * ldr + h * 256 + part * 16;
+        float v[16], m = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) { v[j] = q[j]; m = fmaxf(m, fabsf(v[j])); }
+#pragma unroll
+        for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float inv = m > 0.f ? 127.f / m : 0.f;
+#pragma unroll
+        for (int wd = 0; wd < 4; ++wd) {
+            int x = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) x |= (__float2int_rn(v[wd * 4 + j] * inv) & 0xff) << (8 * j);
+            qq[h * 64 + part * 4 + wd] = x;
+        }
+        if (part == 0) qsc[h] = m / 127.f * 0.0625f;
+    }
+    float acc[16];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) acc[h] = 0.f;
+    float Ma = -INFINITY, Mb = -INFINITY, La = 0.f, Lb = 0.f;
+    const int dw = id >> 2;
+    const uint32_t dsel = (uint32_t) (id & 3) | ((uint32_t) ((id & 3) + 4) << 4);
+    for (int s = 0; s < SUB; ++s) {
+        const int n0 = base + s * kAttChunk, cnt = min(n - n0, kAttChunk);
+        if (cnt <= 0) break;
+        __syncthreads();
+        for (int i = id; i < kAttChunk * 16; i += 256) {
+            const int r = i >> 4, c4 = i & 15;
+            int4 kv4 = make_int4(0, 0, 0, 0), vv4 = make_int4(0, 0, 0, 0);
+            if (r < cnt) {
+                const long long row = (long long) (sel ? sel[n0 + r] : n0 + r) * c_kvs;
+                kv4 = __ldg((const int4*) (K + row) + c4);
+                vv4 = __ldg((const int4*) (V + row) + c4);
+                if (c4 == 0) { ksc[r] = __ldg((const float*) (K + row + kKsOff)); vsc[r] = __ldg((const float*) (V + row + kVsOff)); }
+            }
+            *(int4*) (kk + r * KL + c4 * 4) = kv4;
+            *(int4*) (vv + r * 64 + c4 * 4) = vv4;
+        }
+        __syncthreads();
+        {
+            const int* kr = kk + l * KL;
+            const int* qa = qq + (w * 2) * 64, *qb = qa + 64;
+            int a = 0, b = 0;
+#pragma unroll 4
+            for (int c4 = 0; c4 < 16; ++c4) {
+                const int4 x = *(const int4*) (kr + c4 * 4), ya = *(const int4*) (qa + c4 * 4), yb = *(const int4*) (qb + c4 * 4);
+                a = __dp4a(x.x, ya.x, __dp4a(x.y, ya.y, __dp4a(x.z, ya.z, __dp4a(x.w, ya.w, a))));
+                b = __dp4a(x.x, yb.x, __dp4a(x.y, yb.y, __dp4a(x.z, yb.z, __dp4a(x.w, yb.w, b))));
+            }
+            const float sk = l < cnt ? ksc[l] : 0.f;
+            float fa = l < cnt ? (float) a * qsc[w * 2] * sk : -INFINITY, fb = l < cnt ? (float) b * qsc[w * 2 + 1] * sk : -INFINITY;
+            float ma = fa, mb = fb;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) { ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, d)); mb = fmaxf(mb, __shfl_xor_sync(0xffffffffu, mb, d)); }
+            const float na = fmaxf(Ma, ma), nb = fmaxf(Mb, mb);
+            const float aa = expf(Ma - na), ab = expf(Mb - nb);
+            const float ea = l < cnt ? expf(fa - na) : 0.f, eb = l < cnt ? expf(fb - nb) : 0.f;
+            const float vs = l < cnt ? vsc[l] : 0.f;
+            const float pa = ea * vs, pb = eb * vs;
+            float pma = pa, pmb = pb;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) { pma = fmaxf(pma, __shfl_xor_sync(0xffffffffu, pma, d)); pmb = fmaxf(pmb, __shfl_xor_sync(0xffffffffu, pmb, d)); }
+            uint32_t qa8 = (uint32_t) __float2int_rn(pma > 0.f ? pa * (255.f / pma) : 0.f);
+            uint32_t qb8 = (uint32_t) __float2int_rn(pmb > 0.f ? pb * (255.f / pmb) : 0.f);
+            qa8 |= __shfl_down_sync(0xffffffffu, qa8, 1) << 8;
+            qa8 |= __shfl_down_sync(0xffffffffu, qa8, 2) << 16;
+            qb8 |= __shfl_down_sync(0xffffffffu, qb8, 1) << 8;
+            qb8 |= __shfl_down_sync(0xffffffffu, qb8, 2) << 16;
+            if ((l & 3) == 0) { pq[w * 2][l >> 2] = qa8; pq[w * 2 + 1][l >> 2] = qb8; }
+            La = La * aa + warp_sum(ea); Lb = Lb * ab + warp_sum(eb);
+            Ma = na; Mb = nb;
+            if (l == 0) { al[w * 2] = aa; al[w * 2 + 1] = ab; psc[w * 2] = pma * (1.f / 255.f); psc[w * 2 + 1] = pmb * (1.f / 255.f); }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 16; ++h) acc[h] *= al[h];
+        int sum[16];
+#pragma unroll
+        for (int h = 0; h < 16; ++h) sum[h] = 0;
+        const int nkg = (cnt + 3) >> 2;
+        for (int kg = 0; kg < nkg; ++kg) {
+            const uint32_t r0 = (uint32_t) vv[(kg * 4 + 0) * 64 + dw];
+            const uint32_t r1 = (uint32_t) vv[(kg * 4 + 1) * 64 + dw];
+            const uint32_t r2 = (uint32_t) vv[(kg * 4 + 2) * 64 + dw];
+            const uint32_t r3 = (uint32_t) vv[(kg * 4 + 3) * 64 + dw];
+            const uint32_t b01 = __byte_perm(r0, r1, dsel);
+            const uint32_t b23 = __byte_perm(r2, r3, dsel);
+            const int v4 = (int) __byte_perm(b01, b23, 0x5410u);
+#pragma unroll
+            for (int h = 0; h < 16; ++h) sum[h] = nc_dp4a_su(v4, pq[h][kg], sum[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < 16; ++h) acc[h] = fmaf((float) sum[h], psc[h], acc[h]);
+    }
+    float* o = parts + (size_t) t * kAttBlocks * kAttPart + (size_t) c * kAttPart;
+    if (l == 0) { o[(w * 2) * 258] = Ma; o[(w * 2) * 258 + 1] = La; o[(w * 2 + 1) * 258] = Mb; o[(w * 2 + 1) * 258 + 1] = Lb; }
+#pragma unroll
+    for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = acc[h];
+}
+/// Parallel batched k_att2 for B concurrent decode slots: grid = B * 16, 256 threads.
+__global__ void k_att2_b(const float* __restrict__ parts, const Ctl* C_b, float* __restrict__ os, int per = kAttChunk) {
+    const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;
+    const int nc = (min(C_b[t].pos + 1, kTopAtt) + per - 1) / per;
+    const float* part = parts + (size_t) t * kAttBlocks * kAttPart;
+    float* o = os + (size_t) t * 4096;
+    float m = -INFINITY;
+    for (int c = 0; c < nc; ++c) m = fmaxf(m, part[(size_t) c * kAttPart + h * 258]);
+    float tot = 0.f, v = 0.f;
+    for (int c = 0; c < nc; ++c) {
+        const float* p = part + (size_t) c * kAttPart + h * 258;
+        const float e = expf(p[0] - m);
+        tot += e * p[1];
+        v += e * p[2 + i];
+    }
+    o[h * 256 + i] = v / tot;
+}
 
 // ---- the latent MoE ----------------------------------------------------------------------------------------------
 /// NC_TL timing test: (kind, %globaltimer) pairs, kind 0 = a router signalled, 1 = k_moe_fin starts, 2 = it saw the host.

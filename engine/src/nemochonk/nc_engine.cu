@@ -1194,20 +1194,26 @@ struct Engine {
             for (int i = 0; i < B; ++i) kp.base[i] = bs[i].kv_base + (size_t) l.ai * kv_row;
             k_kvput_b<<<B, 128, 0, st>>>(mq, kMqaRows, l.ikn, l.ikb, C_b, kp);
             for (int i = 0; i < B; ++i) {
-                uint8_t* kb = kp.base[i];
-                __half* Ki = (__half*) kb;
-                __half* Vi = (__half*) (kb + (kv8 ? 256 : 512));
-                __half* IKi = (__half*) (kb + (kv8 ? 512 : 1024));
                 if (bs[i].pos + 1 > kTopAtt) {
+                    __half* IKi = (__half*) (kp.base[i] + (kv8 ? 512 : 1024));
                     if (it16 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
                     else if (it16) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
                     else k_iscore<<<kIdxBlocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                    k_topsel<<<1, 1024, 0, st>>>(isc, C_b + i, isc_cap, sel, 0);
+                    k_topsel<<<1, 1024, 0, st>>>(isc, C_b + i, isc_cap, sel + (size_t) i * kTopAtt, 0);
                 }
-                if (asub == 4 && attq && kv8) k_att1q<4><<<kTopAtt / (kAttChunk * 4), 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel, C_b + i, part, 0);
-                else if (asub == 4) k_att1s<4><<<kTopAtt / (kAttChunk * 4), 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel, C_b + i, part, 0);
-                else k_att1v<<<kAttBlocks, 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel, C_b + i, part, 0);
-                k_att2<<<16, 256, 0, st>>>(part, C_b + i, att + (size_t) i * 4096, 0, (asub == 4 ? 4 : 1) * kAttChunk);
+            }
+            if (asub == 4 && attq && kv8) {
+                k_att1q_b<4><<<B * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq, kMqaRows, kp, sel, C_b, part);
+                k_att2_b<<<B * 16, 256, 0, st>>>(part, C_b, att, 4 * kAttChunk);
+            } else {
+                for (int i = 0; i < B; ++i) {
+                    uint8_t* kb = kp.base[i];
+                    __half* Ki = (__half*) kb;
+                    __half* Vi = (__half*) (kb + (kv8 ? 256 : 512));
+                    if (asub == 4) k_att1s<4><<<kTopAtt / (kAttChunk * 4), 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel + (size_t) i * kTopAtt, C_b + i, part, 0);
+                    else k_att1v<<<kAttBlocks, 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel + (size_t) i * kTopAtt, C_b + i, part, 0);
+                    k_att2<<<16, 256, 0, st>>>(part, C_b + i, att + (size_t) i * 4096, 0, (asub == 4 ? 4 : 1) * kAttChunk);
+                }
             }
             gv(l.out, 0, att, 4096, mix, kDim, B);
         }
