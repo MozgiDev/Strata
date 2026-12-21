@@ -104,6 +104,10 @@ __global__ void k_set(int16_t* tab, int i, int v) { tab[i] = (int16_t) v; }
 /// The step's control block from page-locked host memory, and the best tokens back: small kernels, not copies, because
 /// the copy engine may be busy with experts for tens of milliseconds and a copy would wait behind them.
 __global__ void k_ctl(const Ctl* h, Ctl* d) { if (threadIdx.x < (int) (sizeof(Ctl) / 4)) ((int*) d)[threadIdx.x] = ((const volatile int*) h)[threadIdx.x]; }
+__global__ void k_ctl_n(const Ctl* h, Ctl* d, int n) {
+    const int tot = n * (int) (sizeof(Ctl) / 4);
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) ((int*) d)[i] = ((const volatile int*) h)[i];
+}
 __global__ void k_zero64(unsigned long long* p, int n) { if (threadIdx.x < n) p[threadIdx.x] = 0ull; }
 __global__ void k_put64(const unsigned long long* d, unsigned long long* h, int n) {
     if (threadIdx.x < n) *(volatile unsigned long long*) (h + threadIdx.x) = d[threadIdx.x];
@@ -135,7 +139,17 @@ struct Engine {
     int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr, *isc_dyn = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
-    Ctl *C, *hC;
+    static constexpr int kMaxBatch = 4;
+    static constexpr size_t kGdpS = sizeof(float) * kHeads * kVd * kKd;
+    static constexpr size_t kGdpR = sizeof(float) * kRing * kRaw;
+    static constexpr size_t kGdpQ = sizeof(float) * kRing * kQkvRow;
+    static constexpr size_t kGdpLayer = kGdpS + kGdpR + kGdpQ;
+    struct BatchSlot {
+        int pos = 0, spos = 0;
+        uint8_t* kv_base = nullptr;     // position-0 base pointer (kv_top - kv_tok when kv_elastic)
+        uint8_t* gdp_base = nullptr;    // nullptr for slot 0 (uses l.S/raw/qkv directly), else [n_gdp x kGdpLayer]
+    };
+    Ctl *C, *hC, *C_b = nullptr, *hC_b = nullptr;
     int16_t *slot_tab, *hslot;              // [29][512]
     uint8_t* pool = nullptr;
     // the keys of the MQA layers (nc_kernels.cuh, c_kvs): kv_elastic puts them at the top of the expert pool, where they
@@ -358,9 +372,9 @@ struct Engine {
         logits = (float*) scratch;
         ent_w = dev<float>(kEnt);
         cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); cand_cnt_d = dev<int>(kHeadRows); HCd = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
-        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_slot = dev<int>(kEnt); grp_cnt = dev<int>(1); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1);
+        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_slot = dev<int>(kEnt); grp_cnt = dev<int>(1); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1); C_b = dev<Ctl>(kMaxBatch);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
-        hC = pin<Ctl>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
+        hC = pin<Ctl>(1); hC_b = pin<Ctl>(kMaxBatch); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         pf_n = std::min(kPred, env_int("NC_PF", 0));
         pred = env_int("NC_PRED", 0) || pf_n > 0;
         if (pred) { HP = pin<HostPred>((size_t) n_moe); rt2 = dev<float>(T * 1280); }
@@ -434,11 +448,11 @@ struct Engine {
         isc_cap = nc;
         fprintf(stderr, "dynamic context: indexer buffer expanded to %d tokens (%.1f MiB)\n", isc_cap, (double) kHeadRows * isc_cap * 4.0 / 1048576.0);
     }
-    /// The keys of positions [0, n) need ceil(n * kv_tok / kRec) slots at the top of the pool: grow (their experts
-    /// leave the card) or, with trim, shrink (the slots come back empty and the cache fills them).
-    bool kv_fit(long long n, bool trim = false) {
+    /// Reserves `bytes` at the top of the elastic expert pool (for KV caches and extra batch GDP states);
+    /// with trim, returns freed slots to `free_sl` so the expert cache refills them.
+    bool pool_fit_bytes(size_t bytes, bool trim = false) {
         if (!kv_elastic) return false;
-        const int need = (int) ((n * kv_tok + (long long) kRec - 1) / (long long) kRec);
+        const int need = (int) ((bytes + kRec - 1) / kRec);
         if (need > slots) die("the keys do not fit the expert pool");
         if (need > kv_taken) {
             for (int s = slots - need; s < slots - kv_taken; ++s) {
@@ -453,6 +467,11 @@ struct Engine {
             kv_taken = need;
         }
         return false;
+    }
+    /// The keys of positions [0, n) need ceil(n * kv_tok / kRec) slots at the top of the pool: grow (their experts
+    /// leave the card) or, with trim, shrink (the slots come back empty and the cache fills them).
+    bool kv_fit(long long n, bool trim = false) {
+        return pool_fit_bytes((size_t) std::max<long long>(0, n) * (size_t) kv_tok, trim);
     }
     void load_experts() {
         const size_t n = (size_t) 29 * kExperts * kRec;
@@ -1136,6 +1155,109 @@ struct Engine {
             fclose(f); tl_host.clear(); tl_on = false;
         }
         spos = commit ? pos + T : pos; ++n_steps;
+        t_trunk += ms_since(s0);
+    }
+    /// Batched decode mixer for B concurrent agents (1 token per slot): dense projections run ONCE for all B rows,
+    /// while recurrent GDP states and MQA KV caches are addressed per slot without modifying any CUDA kernel.
+    void mixer_batch(Layer& l, const float* x, int B, const BatchSlot* bs) {
+        if (l.mix == 'M') {
+            gv(l.in, 0, x, kDim, rawlin, kRaw, B);
+            for (int i = 0; i < B; ++i) {
+                float *Si = l.S, *Ri = l.raw, *Qi = l.qkv;
+                if (bs[i].gdp_base) {
+                    uint8_t* g = bs[i].gdp_base + (size_t) l.gi * kGdpLayer;
+                    Si = (float*) g;
+                    Ri = (float*) (g + kGdpS);
+                    Qi = (float*) (g + kGdpS + kGdpR);
+                }
+                k_conv<true><<<kHeads, 128, 0, st>>>(Ri, rawlin + (size_t) i * kRaw, l.conv, l.alog, l.dtb, C_b + i, Qi);
+                k_scan<<<kHeads, 256, 0, st>>>(Si, Qi, nullptr, rawlin + (size_t) i * kRaw, l.onorm, C_b + i, 1, att + (size_t) i * 1536);
+            }
+            gv(l.out, 0, att, 1536, mix, kDim, B);
+        } else {
+            gv(l.in, 0, x, kDim, mq, kMqaRows, B);
+            bool any_lng = false;
+            for (int i = 0; i < B; ++i) any_lng |= (bs[i].pos + 1 > kTopAtt);
+            if (any_lng) {
+                k_ln<<<B, 256, 0, st>>>(x, l.iqn, l.iqb, xn);
+                gv(l.iq, 0, xn, kDim, iqv, 512, B);
+            }
+            const long long kv_row = kv8 ? kKv8Row : 1280;
+            static const bool it16 = env_int("NC_IDX16", 1) != 0 || kv8;
+            static const bool idxq = env_int("NC_IDXQ", 1) != 0;
+            static const int asub = env_int("NC_ATT_SUB", 4);
+            static const bool attq = env_int("NC_ATTQ", 1) != 0;
+            for (int i = 0; i < B; ++i) {
+                uint8_t* kb = bs[i].kv_base + (size_t) l.ai * kv_row;
+                __half* Ki = (__half*) kb;
+                __half* Vi = (__half*) (kb + (kv8 ? 256 : 512));
+                __half* IKi = (__half*) (kb + (kv8 ? 512 : 1024));
+                k_kvput<<<1, 128, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, l.ikn, l.ikb, C_b + i, Ki, Vi, IKi);
+                if (bs[i].pos + 1 > kTopAtt) {
+                    if (it16 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                    else if (it16) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                    else k_iscore<<<kIdxBlocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                    k_topsel<<<1, 1024, 0, st>>>(isc, C_b + i, isc_cap, sel, 0);
+                }
+                if (asub == 4 && attq && kv8) k_att1q<4><<<kTopAtt / (kAttChunk * 4), 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel, C_b + i, part, 0);
+                else if (asub == 4) k_att1s<4><<<kTopAtt / (kAttChunk * 4), 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel, C_b + i, part, 0);
+                else k_att1v<<<kAttBlocks, 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel, C_b + i, part, 0);
+                k_att2<<<16, 256, 0, st>>>(part, C_b + i, att + (size_t) i * 4096, 0, (asub == 4 ? 4 : 1) * kAttChunk);
+            }
+            gv(l.out, 0, att, 4096, mix, kDim, B);
+        }
+    }
+    /// One batched decode step for B concurrent agents (1 token each, committed into each slot's state).
+    void step_batch(const int* tok, int B, const BatchSlot* bs) {
+        const auto s0 = Clock::now();
+        draft_last = false;
+        head_off = 0;
+        hC->pos = bs[0].pos; hC->spos = bs[0].spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = 1; up_at_step = n_up;
+        int max_pos = 0;
+        for (int i = 0; i < B; ++i) {
+            hC_b[i].pos = bs[i].pos; hC_b[i].spos = bs[i].spos; hC_b[i].seq = seq; hC_b[i].lthr = lthr; hC_b[i].commit = 1;
+            if (bs[i].pos > max_pos) max_pos = bs[i].pos;
+        }
+        put_emb(tok, B);
+        ensure_isc(max_pos + 1);
+        if (dyn_up && slots) {
+            CK(cudaEventRecord(ev_up, cp));
+            CK(cudaStreamWaitEvent(st, ev_up, 0));
+            for (float& v : score) v *= dyn_decay;
+        }
+        k_ctl<<<1, 32, 0, st>>>(hC, C);
+        k_ctl_n<<<1, 32, 0, st>>>(hC_b, C_b, B);
+        k_wrT<768><<<B, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
+        for (int b = 0; b < 40; ++b) {
+            Layer& l = L[(size_t) b];
+            if (l.ffn == 'E') moe_begin(l, B);
+            mixer_batch(l, xa, B, bs);
+            float* o1 = b == 39 ? hid : xa;
+            k_wrT<768><<<B, 768, 0, st>>>(R, mix, nullptr, kDim, l.wr_mix, l.ffn ? xf : o1, xs);
+            if (l.ffn == 'E') {
+                moe_end(l, B);
+                k_wrT<768><<<B, 768, 0, st>>>(R, sh, up2, kDim, l.wr_ffn, o1, xs);
+                cudaStreamQuery(st);
+                serve_moe(l.mi, B);
+            } else if (l.ffn == '-') {
+                gv(l.w1, kActReluSq, xf, kDim, h1, 12288, B);
+                gv(l.w2, 0, h1, 12288, sh, kDim, B);
+                k_wrT<768><<<B, 768, 0, st>>>(R, sh, nullptr, kDim, l.wr_ffn, o1, xs);
+            }
+        }
+        enqueue_head(hid, B);
+        cudaStreamQuery(st);
+        if (dyn_up && slots) {
+            const auto f0 = Clock::now();
+            static const int early = env_int("NC_UP_EARLY", 14);
+            flush(early > 0 ? std::max(0, dyn_up - (int) (n_up - up_at_step)) : dyn_up);
+            staged_step = 0;
+            std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
+            t_flush += ms_since(f0);
+        }
+        finish();
+        if (head2) exact_head(B);
+        ++n_steps;
         t_trunk += ms_since(s0);
     }
     /// The MTP block over the T rows of the last trunk step: tok_next[t] is the token after row t.  Same pos as that step.

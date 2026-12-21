@@ -65,51 +65,105 @@ class Engine:
                 self.slots, self.experts, self.slot_mib = (int(f[2]), int(f[3]), float(f[4])) if len(f) >= 5 else (None, None, None)
                 break
         log("engine ready, context", self.ctx)
-        self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.req_lock = threading.Lock()
+        self.next_rid = 1
+        self.pending: dict[int, dict] = {}
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
 
-    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop, emb: str | None = None,
-                 progress=None) -> dict:
-        """Runs one request; on_token(id) per token.  Returns the DONE fields.
-        If on_token raises (the client went away), the engine is told to STOP and its output is read up to DONE before
-        the exception goes on: the next request must not receive this one's tokens."""
-        keys = " ".join(f"{k}={v}" for k, v in sampling.items() if v is not None)
-        if emb:
-            keys += f" emb={emb}"
-        self.p.stdin.write(f"GEN {max_new} {keys} {','.join(map(str, ids))}\n".replace("  ", " "))
-        self.p.stdin.flush()
-        stopped, err = False, None
+    def _send(self, line: str):
+        with self.write_lock:
+            self.p.stdin.write(line)
+            self.p.stdin.flush()
+
+    def _read_loop(self):
         while True:
             line = self.p.stdout.readline()
             if not line:
-                raise RuntimeError("the engine ended during a request")
+                with self.req_lock:
+                    for st in self.pending.values():
+                        st["err"] = RuntimeError("the engine ended during a request")
+                        st["ev"].set()
+                    self.pending.clear()
+                return
             line = line.rstrip("\n")
-            if line.startswith("T "):
-                if err is None:
-                    try:
-                        on_token(int(line[2:]))
-                    except Exception as e:
-                        err = e
-                if not stopped and (err is not None or should_stop()):
-                    stopped = True
-                    self.p.stdin.write("STOP\n")
-                    self.p.stdin.flush()
-            elif line.startswith("DONE"):
-                if err is not None:
-                    log("client gone: the engine stopped after", line.split()[1], "tokens")
-                    raise err
+            if line.startswith("BT "):
                 f = line.split()
-                d = {"produced": int(f[1]), "prompt": int(f[2]), "prompt_ms": float(f[3]), "gen_ms": float(f[4]), "finish": f[5],
-                     "reused": None, "drafts": None, "accepted": None}
-                if len(f) >= 9:                     # an engine from 19/12 on: prompt tokens reused, MTP drafts, accepted
-                    d.update(reused=int(f[6]), drafts=int(f[7]), accepted=int(f[8]))
-                return d
-            elif line.startswith("PP "):
-                if progress is not None:
-                    f = line.split()
-                    progress(int(f[1]), int(f[2]))
-            elif line.startswith("ERR"):
-                raise ValueError(line[4:])
-            # INFO: ignored
+                rid, tok = int(f[1]), int(f[2])
+                with self.req_lock:
+                    st = self.pending.get(rid)
+                if st is None:
+                    continue
+                if st["err"] is None:
+                    try:
+                        st["on_token"](tok)
+                    except Exception as e:
+                        st["err"] = e
+                if not st["stopped"] and (st["err"] is not None or st["should_stop"]()):
+                    st["stopped"] = True
+                    try:
+                        self._send(f"BSTOP {rid}\n")
+                    except Exception:
+                        pass
+            elif line.startswith("BPP "):
+                f = line.split()
+                rid, done_tok, tot = int(f[1]), int(f[2]), int(f[3])
+                with self.req_lock:
+                    st = self.pending.get(rid)
+                if st is not None and st["progress"] is not None:
+                    try:
+                        st["progress"](done_tok, tot)
+                    except Exception:
+                        pass
+            elif line.startswith("BDONE "):
+                f = line.split()
+                rid = int(f[1])
+                d = {"produced": int(f[2]), "prompt": int(f[3]), "prompt_ms": float(f[4]), "gen_ms": float(f[5]),
+                     "finish": f[6], "reused": None, "drafts": None, "accepted": None}
+                if len(f) >= 10:
+                    d.update(reused=int(f[7]), drafts=int(f[8]), accepted=int(f[9]))
+                with self.req_lock:
+                    st = self.pending.pop(rid, None)
+                if st is not None:
+                    st["res"] = d
+                    st["ev"].set()
+            elif line.startswith("BERR "):
+                p = line.split(" ", 2)
+                rid = int(p[1])
+                msg = p[2] if len(p) > 2 else "engine error"
+                with self.req_lock:
+                    st = self.pending.pop(rid, None)
+                if st is not None:
+                    st["err"] = ValueError(msg)
+                    st["ev"].set()
+
+    def generate(self, ids: list[int], max_new: int, sampling: dict, on_token, should_stop, emb: str | None = None,
+                 progress=None) -> dict:
+        """Runs one request concurrently via BGEN <rid>; on_token(id) per token. Returns the DONE fields."""
+        keys = " ".join(f"{k}={v}" for k, v in sampling.items() if v is not None)
+        if emb:
+            keys += f" emb={emb}"
+        ev = threading.Event()
+        st = {"on_token": on_token, "should_stop": should_stop, "progress": progress,
+              "stopped": False, "err": None, "res": None, "ev": ev}
+        with self.req_lock:
+            rid = self.next_rid
+            self.next_rid += 1
+            self.pending[rid] = st
+        cmd = f"BGEN {rid} {max_new} {keys} {','.join(map(str, ids))}\n".replace("  ", " ")
+        try:
+            self._send(cmd)
+        except Exception:
+            with self.req_lock:
+                self.pending.pop(rid, None)
+            raise
+        ev.wait()
+        if st["err"] is not None:
+            if st["res"] is not None:
+                log("client gone: the engine stopped after", st["res"]["produced"], "tokens")
+            raise st["err"]
+        return st["res"]
 
     def close(self):
         try:
@@ -294,6 +348,9 @@ class Service:
         self.model = cfg.get("model_name", "nemochonk-nano")
         self.effort = cfg.get("reasoning_effort", "high")
         self.live = {"state": "idle", "tok_s": None, "queued": 0}
+        self.live_lock = threading.Lock()
+        self.active_reqs = 0
+        self.recent_toks = collections.deque()
         # the Monitor tab's data (GET /metrics), as Strata's server gives it: the finished requests (newest last),
         # the totals since the start, and the hardware sampler (terminal/serve/telemetry.py) with a minute of history
         self.history = collections.deque(maxlen=500)
@@ -394,51 +451,60 @@ class Service:
         state = {"stop": False}
 
         live = self.live
-        live["queued"] += 1
-        gen = {"n": 0, "t": None, "recent": collections.deque()}
+        gen = {"n": 0, "t": None}
         read = {"t": None, "first": None}
+        t0 = time.time()
 
         def progress(done_tokens, total):
             now = time.time()
             if read["t"] is None:
                 read["t"], read["first"] = now, done_tokens
-            live["prompt_read"] = done_tokens
-            if now > read["t"] + 0.5:
-                live["prefill_tok_s_mean"] = round((done_tokens - read["first"]) / (now - read["t"]), 1)
+            with self.live_lock:
+                live["prompt_read"] = done_tokens
+                if now > read["t"] + 0.5:
+                    live["prefill_tok_s_mean"] = round((done_tokens - read["first"]) / (now - read["t"]), 1)
 
         def on_token(t):
             now = time.time()
-            if gen["t"] is None:
-                gen["t"] = now
-                live.update(state="generating", prompt_read=None, first_token=now)
-            gen["n"] += 1
-            live["generated"] = gen["n"]
-            rec = gen["recent"]                     # the rate over the last 3 s, and the mean since the first token
-            rec.append(now)
-            while rec and rec[0] < now - 3.0:
-                rec.popleft()
-            if len(rec) > 1:
-                live["tok_s"] = round((len(rec) - 1) / max(rec[-1] - rec[0], 1e-3), 1)
-            if gen["n"] > 1:
-                live["tok_s_mean"] = round((gen["n"] - 1) / max(now - gen["t"], 1e-3), 1)
+            with self.live_lock:
+                if gen["t"] is None:
+                    gen["t"] = now
+                    live.update(state="generating", prompt_read=None, first_token=now)
+                gen["n"] += 1
+                live["generated"] = gen["n"]
+                rec = self.recent_toks               # aggregate rate over the last 3 s across all parallel agents
+                rec.append(now)
+                while rec and rec[0] < now - 3.0:
+                    rec.popleft()
+                if len(rec) > 1:
+                    live["tok_s"] = round((len(rec) - 1) / max(rec[-1] - rec[0], 1e-3), 1)
+                if gen["n"] > 1:
+                    live["tok_s_mean"] = round((gen["n"] - 1) / max(now - gen["t"], 1e-3), 1)
             kind, d = rep.feed(t)
             if d:
                 emit(kind, d)
             if stops and any(s and s in rep.text for s in stops):
                 state["stop"] = True
 
-        try:
-            with self.engine.lock:
-                live["queued"] -= 1
-                t0 = time.time()
+        with self.live_lock:
+            self.active_reqs += 1
+            live["queued"] = max(0, self.active_reqs - 4)
+            if self.active_reqs == 1:
                 live.update(state="reading", prompt_tokens=len(ids), prompt_total=len(ids), prompt_read=0, max_tokens=max_new,
                             generated=0, started=t0, tok_s=None, tok_s_mean=None, prefill_tok_s_mean=None)
-                done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"], emb, progress)
+        try:
+            done = self.engine.generate(ids, max_new, samp, on_token, lambda: state["stop"], emb, progress)
         finally:
-            live["state"] = "idle"
-            for k in ("prompt_tokens", "prompt_read", "prompt_total", "max_tokens", "generated", "started", "first_token",
-                      "tok_s", "tok_s_mean", "prefill_tok_s_mean"):
-                live.pop(k, None)
+            with self.live_lock:
+                self.active_reqs -= 1
+                live["queued"] = max(0, self.active_reqs - 4)
+                if self.active_reqs <= 0:
+                    self.active_reqs = 0
+                    live["state"] = "idle"
+                    self.recent_toks.clear()
+                    for k in ("prompt_tokens", "prompt_read", "prompt_total", "max_tokens", "generated", "started", "first_token",
+                              "tok_s", "tok_s_mean", "prefill_tok_s_mean"):
+                        live.pop(k, None)
             if emb:
                 try:
                     os.remove(emb)

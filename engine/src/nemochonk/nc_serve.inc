@@ -22,6 +22,7 @@ struct Lines {
     std::mutex m;
     std::condition_variable cv;
     std::deque<std::string> q;
+    std::vector<int> bstop;
     bool eof = false;
     std::atomic<bool> stop{false};
     void start() {
@@ -30,6 +31,12 @@ struct Lines {
             while (std::getline(std::cin, s)) {
                 if (!s.empty() && s.back() == '\r') s.pop_back();
                 if (s == "STOP") { stop = true; continue; }
+                if (s.rfind("BSTOP ", 0) == 0) {
+                    const int rid = atoi(s.c_str() + 6);
+                    std::lock_guard<std::mutex> g(m);
+                    bstop.push_back(rid);
+                    continue;
+                }
                 std::lock_guard<std::mutex> g(m);
                 q.push_back(s);
                 cv.notify_one();
@@ -45,6 +52,28 @@ struct Lines {
         if (q.empty()) return false;
         s = std::move(q.front());
         q.pop_front();
+        return true;
+    }
+    bool has_next() {
+        std::lock_guard<std::mutex> g(m);
+        return !q.empty();
+    }
+    bool peek_is_bgen() {
+        std::lock_guard<std::mutex> g(m);
+        return !q.empty() && q.front().rfind("BGEN ", 0) == 0;
+    }
+    bool try_next(std::string& s) {
+        std::lock_guard<std::mutex> g(m);
+        if (q.empty()) return false;
+        s = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
+    bool take_bstop(int rid) {
+        std::lock_guard<std::mutex> g(m);
+        auto it = std::find(bstop.begin(), bstop.end(), rid);
+        if (it == bstop.end()) return false;
+        bstop.erase(it);
         return true;
     }
 };
@@ -150,36 +179,41 @@ struct SessionCache {
             items.erase(it);
         }
     }
-    void save(Engine& E, const std::vector<int>& seq) {
-        if (max_items <= 0 || max_bytes == 0 || E.pos < 32 || (int) seq.size() < E.pos) return;
-        const size_t gb = gdp_bytes(E), kb = (size_t) E.pos * (size_t) E.kv_tok;
+    void save_from(Engine& E, const std::vector<int>& seq, int pos, int spos, const uint8_t* gdp_vram, const uint8_t* kv_top) {
+        if (max_items <= 0 || max_bytes == 0 || pos < 32 || (int) seq.size() < pos) return;
+        const size_t gb = gdp_bytes(E), kb = (size_t) pos * (size_t) E.kv_tok;
         if (gb + kb > max_bytes) return;
-        // Replace an existing session if it is a prefix of this one (same agent advancing turns) or identical
         for (size_t i = 0; i < items.size(); ++i) {
-            if (items[i].pos <= E.pos && std::equal(items[i].ids.begin(), items[i].ids.end(), seq.begin())) {
+            if (items[i].pos <= pos && std::equal(items[i].ids.begin(), items[i].ids.end(), seq.begin())) {
                 items.erase(items.begin() + (ptrdiff_t) i);
                 break;
             }
         }
         evict_for(gb + kb);
         HostSession s;
-        s.ids.assign(seq.begin(), seq.begin() + E.pos);
-        s.pos = E.pos; s.spos = E.spos; s.lru = ++tick;
+        s.ids.assign(seq.begin(), seq.begin() + pos);
+        s.pos = pos; s.spos = spos; s.lru = ++tick;
         s.gdp.resize(gb);
-        uint8_t* dst = s.gdp.data();
-        const size_t bS = sizeof(float) * kHeads * kVd * kKd;
-        const size_t bR = sizeof(float) * kRing * kRaw;
-        const size_t bQ = sizeof(float) * kRing * kQkvRow;
-        for (auto& l : E.L) {
-            if (!l.S) continue;
-            CK(cudaMemcpy(dst, l.S, bS, cudaMemcpyDeviceToHost)); dst += bS;
-            CK(cudaMemcpy(dst, l.raw, bR, cudaMemcpyDeviceToHost)); dst += bR;
-            CK(cudaMemcpy(dst, l.qkv, bQ, cudaMemcpyDeviceToHost)); dst += bQ;
+        if (gdp_vram) {
+            CK(cudaMemcpy(s.gdp.data(), gdp_vram, gb, cudaMemcpyDeviceToHost));
+        } else {
+            uint8_t* dst = s.gdp.data();
+            const size_t bS = Engine::kGdpS, bR = Engine::kGdpR, bQ = Engine::kGdpQ;
+            for (auto& l : E.L) {
+                if (!l.S) continue;
+                CK(cudaMemcpy(dst, l.S, bS, cudaMemcpyDeviceToHost)); dst += bS;
+                CK(cudaMemcpy(dst, l.raw, bR, cudaMemcpyDeviceToHost)); dst += bR;
+                CK(cudaMemcpy(dst, l.qkv, bQ, cudaMemcpyDeviceToHost)); dst += bQ;
+            }
         }
         s.kv.resize(kb);
-        const uint8_t* kv_src = E.kv_elastic ? (E.pool + (size_t) E.slots * kRec - kb) : (const uint8_t*) E.kv;
+        const uint8_t* kv_src = E.kv_elastic ? (kv_top - kb) : (const uint8_t*) E.kv;
         CK(cudaMemcpy(s.kv.data(), kv_src, kb, cudaMemcpyDeviceToHost));
         items.push_back(std::move(s));
+    }
+    void save(Engine& E, const std::vector<int>& seq) {
+        const uint8_t* kv_top = E.pool + (size_t) E.slots * kRec;
+        save_from(E, seq, E.pos, E.spos, nullptr, kv_top);
     }
     /// Finds the cached session with the longest exact prefix matching `ids` (strictly shorter than ids.size()).
     int find_best(const std::vector<int>& ids) const {
@@ -192,16 +226,14 @@ struct SessionCache {
         }
         return best;
     }
-    int restore(Engine& E, int idx, std::vector<int>& seq) {
+    int restore(Engine& E, int idx, std::vector<int>& seq, bool trim_pool = true) {
         HostSession& s = items[(size_t) idx];
         s.lru = ++tick;
         const auto a = Clock::now();
-        E.kv_fit((long long) s.pos, true);
+        E.kv_fit((long long) s.pos, trim_pool);
         CK(cudaStreamSynchronize(E.cp));
         const uint8_t* src = s.gdp.data();
-        const size_t bS = sizeof(float) * kHeads * kVd * kKd;
-        const size_t bR = sizeof(float) * kRing * kRaw;
-        const size_t bQ = sizeof(float) * kRing * kQkvRow;
+        const size_t bS = Engine::kGdpS, bR = Engine::kGdpR, bQ = Engine::kGdpQ;
         for (auto& l : E.L) {
             if (!l.S) continue;
             CK(cudaMemcpy(l.S, src, bS, cudaMemcpyHostToDevice)); src += bS;
@@ -218,6 +250,73 @@ struct SessionCache {
     }
 };
 
+/// Safe D2D copy that handles overlapping VRAM ranges cleanly.
+void safe_d2d(uint8_t* dst, const uint8_t* src, size_t n) {
+    if (n == 0 || dst == src) return;
+    if (dst + n <= src || src + n <= dst) {
+        CK(cudaMemcpy(dst, src, n, cudaMemcpyDeviceToDevice));
+        return;
+    }
+    std::vector<uint8_t> tmp(n);
+    CK(cudaMemcpy(tmp.data(), src, n, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(dst, tmp.data(), n, cudaMemcpyHostToDevice));
+}
+void gdp_from_live(Engine& E, uint8_t* dst_vram) {
+    for (auto& l : E.L) {
+        if (!l.S) continue;
+        CK(cudaMemcpy(dst_vram, l.S, Engine::kGdpS, cudaMemcpyDeviceToDevice)); dst_vram += Engine::kGdpS;
+        CK(cudaMemcpy(dst_vram, l.raw, Engine::kGdpR, cudaMemcpyDeviceToDevice)); dst_vram += Engine::kGdpR;
+        CK(cudaMemcpy(dst_vram, l.qkv, Engine::kGdpQ, cudaMemcpyDeviceToDevice)); dst_vram += Engine::kGdpQ;
+    }
+}
+void gdp_to_live(Engine& E, const uint8_t* src_vram) {
+    for (auto& l : E.L) {
+        if (!l.S) continue;
+        CK(cudaMemcpy(l.S, src_vram, Engine::kGdpS, cudaMemcpyDeviceToDevice)); src_vram += Engine::kGdpS;
+        CK(cudaMemcpy(l.raw, src_vram, Engine::kGdpR, cudaMemcpyDeviceToDevice)); src_vram += Engine::kGdpR;
+        CK(cudaMemcpy(l.qkv, src_vram, Engine::kGdpQ, cudaMemcpyDeviceToDevice)); src_vram += Engine::kGdpQ;
+    }
+}
+
+struct ActiveReq {
+    int rid = 0, max_new = 0;
+    Sampling sp;
+    std::mt19937_64 rng;
+    std::vector<int> ids;           // full token history (prompt + emitted so far)
+    int pos = 0, spos = 0, cap = 0; // pos: tokens in KV/GDP; cap: reserved KV tokens in VRAM
+    uint8_t* kv_top = nullptr;      // top byte pointer of KV region in pool (grows downward)
+    uint8_t* gdp_base = nullptr;    // nullptr for slot 0 (live l.S/raw/qkv), else in pool
+    uint8_t* bottom = nullptr;      // lowest byte used by this slot in pool
+    int nx = -1, d = -1;
+    std::vector<std::pair<int, double>> qd;
+    int produced = 0, prompt_len = 0, keep = 0, n_dr = 0, n_ac = 0;
+    double prompt_ms = 0.0;
+    Clock::time_point t_gen0;
+    const char* fin = "length";
+};
+
+bool parse_gen_args(std::istringstream& ss, int& max_new, Sampling& sp, std::vector<int>& ids, std::string& emb_path) {
+    std::string w;
+    if (!(ss >> max_new)) return false;
+    while (ss >> w) {
+        const size_t e = w.find('=');
+        if (e == std::string::npos) {
+            std::istringstream is(w);
+            std::string x;
+            while (std::getline(is, x, ',')) if (!x.empty()) ids.push_back(atoi(x.c_str()));
+            continue;
+        }
+        const std::string k = w.substr(0, e), v = w.substr(e + 1);
+        if (k == "temperature") sp.temp = (float) atof(v.c_str());
+        else if (k == "top_p") sp.top_p = (float) atof(v.c_str());
+        else if (k == "top_k") sp.top_k = atoi(v.c_str());
+        else if (k == "min_p") sp.min_p = (float) atof(v.c_str());
+        else if (k == "seed") { sp.has_seed = true; sp.seed = strtoull(v.c_str(), nullptr, 10); }
+        else if (k == "emb") emb_path = v;
+    }
+    return true;
+}
+
 int serve(Engine& E, int win) {
     constexpr int kEos = 2;
     Lines in;
@@ -226,6 +325,12 @@ int serve(Engine& E, int win) {
     printf("READY %d %d %d %.0f\n", E.ctx, E.slots, E.n_moe * kExperts, (double) E.slots * kRec / 1048576.0);   // context, expert slots in VRAM, experts, their MiB
     fflush(stdout);
     const bool use_mtp = env_int("NC_MTP", 1) != 0;
+    const int max_batch = E.kv_elastic ? std::max(1, std::min(Engine::kMaxBatch, env_int("NC_MAX_BATCH", 4))) : 1;
+    const size_t gdp_aligned = (SessionCache::gdp_bytes(E) + 255) & ~(size_t) 255;
+    uint8_t* const kv_pool_top = E.pool + (size_t) E.slots * kRec;
+    const size_t pool_limit_bytes = (size_t) std::max(0, E.slots - env_int("NC_KV_KEEP_SLOTS", 64)) * kRec;
+    static const bool spec = env_int("NC_SPEC", 1) != 0;
+    static const int mtail = env_int("NC_MTP_TAIL", 4096);
     std::vector<int> seq;       // the conversation: E.pos of its tokens are in the engine
     Snap sn;
     SessionCache scache;
@@ -233,6 +338,424 @@ int serve(Engine& E, int win) {
     std::string line;
     while (in.next(line)) {
         if (line == "QUIT") break;
+        if (line.rfind("BGEN ", 0) == 0) {
+            // Continuous-batching scheduler: handles 1..max_batch concurrent BGEN requests seamlessly.
+            // B == 1 uses the exact fast MTP path; B >= 2 runs step_batch() reading dense weights once per step.
+            std::vector<ActiveReq> active;
+            std::deque<std::string> deferred;
+            deferred.push_back(std::move(line));
+            E.cpu->awake(true);
+
+            auto align_cap = [](int n) { return ((n + 511) / 512) * 512; };
+            auto align_down_256 = [](uint8_t* p) -> uint8_t* { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
+
+            auto pool_bytes_needed = [&](const std::vector<int>& caps) -> size_t {
+                size_t tot = 0;
+                for (size_t i = 0; i < caps.size(); ++i) {
+                    tot += (size_t) caps[i] * (size_t) E.kv_tok;
+                    if (i > 0) tot = ((tot + 255) & ~(size_t) 255) + gdp_aligned;
+                }
+                return tot;
+            };
+
+            auto repack_slots = [&](const std::vector<int>& new_caps) {
+                const size_t B = active.size();
+                if (B == 0) { E.pool_fit_bytes(0, true); return; }
+                // Compute new layout downward from kv_pool_top
+                std::vector<uint8_t*> n_kv_top(B), n_gdp(B, nullptr), n_bot(B);
+                uint8_t* cur = kv_pool_top;
+                for (size_t i = 0; i < B; ++i) {
+                    n_kv_top[i] = cur;
+                    cur -= (size_t) new_caps[i] * (size_t) E.kv_tok;
+                    if (i > 0) {
+                        cur = align_down_256(cur - gdp_aligned);
+                        n_gdp[i] = cur;
+                    }
+                    n_bot[i] = cur;
+                }
+                E.pool_fit_bytes((size_t) (kv_pool_top - n_bot.back()), false);
+                CK(cudaStreamSynchronize(E.cp));
+                // Move slots: if moving downward, go high->low; if upward, go low->high.
+                // Determine direction per slot safely (bounce via host if any two moves could cross).
+                bool simple_down = true, simple_up = true;
+                for (size_t i = 1; i < B; ++i) {
+                    if (n_bot[i] > active[i].bottom) simple_down = false;
+                    if (n_bot[i] < active[i].bottom) simple_up = false;
+                }
+                auto move_one = [&](size_t i) {
+                    const size_t kb = (size_t) active[i].pos * (size_t) E.kv_tok;
+                    if (n_kv_top[i] != active[i].kv_top && kb > 0)
+                        safe_d2d(n_kv_top[i] - kb, active[i].kv_top - kb, kb);
+                    if (i > 0 && n_gdp[i] != active[i].gdp_base && active[i].gdp_base)
+                        safe_d2d(n_gdp[i], active[i].gdp_base, gdp_aligned);
+                    active[i].cap = new_caps[i];
+                    active[i].kv_top = n_kv_top[i];
+                    active[i].gdp_base = n_gdp[i];
+                    active[i].bottom = n_bot[i];
+                };
+                if (simple_down) {
+                    for (size_t i = B; i-- > 0;) move_one(i);
+                } else if (simple_up) {
+                    for (size_t i = 0; i < B; ++i) move_one(i);
+                } else {
+                    // Mixed direction: stage extra slots to host RAM temporarily (rare)
+                    std::vector<std::vector<uint8_t>> hkv(B), hgdp(B);
+                    for (size_t i = 1; i < B; ++i) {
+                        const size_t kb = (size_t) active[i].pos * (size_t) E.kv_tok;
+                        hkv[i].resize(kb);
+                        if (kb) CK(cudaMemcpy(hkv[i].data(), active[i].kv_top - kb, kb, cudaMemcpyDeviceToHost));
+                        hgdp[i].resize(gdp_aligned);
+                        if (active[i].gdp_base) CK(cudaMemcpy(hgdp[i].data(), active[i].gdp_base, gdp_aligned, cudaMemcpyDeviceToHost));
+                    }
+                    for (size_t i = 0; i < B; ++i) {
+                        active[i].cap = new_caps[i];
+                        active[i].kv_top = n_kv_top[i];
+                        active[i].gdp_base = n_gdp[i];
+                        active[i].bottom = n_bot[i];
+                        if (i > 0) {
+                            const size_t kb = hkv[i].size();
+                            if (kb) CK(cudaMemcpy(active[i].kv_top - kb, hkv[i].data(), kb, cudaMemcpyHostToDevice));
+                            CK(cudaMemcpy(active[i].gdp_base, hgdp[i].data(), gdp_aligned, cudaMemcpyHostToDevice));
+                        }
+                    }
+                }
+                E.pool_fit_bytes((size_t) (kv_pool_top - active.back().bottom), true);
+            };
+
+            auto finish_slot = [&](size_t idx) {
+                ActiveReq r = std::move(active[idx]);
+                const double gen_ms = ms_since(r.t_gen0);
+                printf("BDONE %d %d %d %.1f %.1f %s %d %d %d\n", r.rid, r.produced, r.prompt_len, r.prompt_ms, gen_ms, r.fin, r.keep, r.n_dr, r.n_ac);
+                fflush(stdout);
+                fprintf(stderr, "request[%d]: %d prompt tokens (%d reused) in %.0f ms, %d written in %.0f ms (%.1f tok/s), %s; drafts %d accepted %d (%.0f %%)\n",
+                        r.rid, r.prompt_len, r.keep, r.prompt_ms, r.produced, gen_ms, r.produced / std::max(1e-3, gen_ms) * 1e3, r.fin, r.n_dr, r.n_ac, 100.0 * r.n_ac / std::max(1, r.n_dr));
+                if (active.size() == 1) {
+                    // Last active slot: keep it live in VRAM (E.pos/seq) for 0ms next-turn reuse AND save in scache
+                    E.pos = r.pos; E.spos = r.spos; seq = r.ids;
+                    scache.save(E, seq);
+                    active.clear();
+                    return;
+                }
+                scache.save_from(E, r.ids, r.pos, r.spos, r.gdp_base, r.kv_top);
+                if (idx == 0) {
+                    // Promote the bottom-most slot into slot 0 (zero sliding of middle slots!)
+                    ActiveReq prom = std::move(active.back());
+                    active.pop_back();
+                    const int new_cap0 = std::max(r.cap, align_cap(prom.pos + 2048));
+                    if (new_cap0 > r.cap && active.size() > 1) {
+                        // Need more space at slot 0: copy promoted to host, repack remaining, then restore to slot 0
+                        const size_t kb = (size_t) prom.pos * (size_t) E.kv_tok;
+                        std::vector<uint8_t> hkv(kb);
+                        if (kb) CK(cudaMemcpy(hkv.data(), prom.kv_top - kb, kb, cudaMemcpyDeviceToHost));
+                        gdp_to_live(E, prom.gdp_base);
+                        active[0] = std::move(prom);
+                        active[0].gdp_base = nullptr; active[0].kv_top = kv_pool_top; active[0].cap = r.cap; active[0].pos = 0;
+                        std::vector<int> caps;
+                        caps.push_back(new_cap0);
+                        for (size_t i = 1; i < active.size(); ++i) caps.push_back(active[i].cap);
+                        repack_slots(caps);
+                        if (kb) CK(cudaMemcpy(kv_pool_top - kb, hkv.data(), kb, cudaMemcpyHostToDevice));
+                        active[0].pos = (int) (kb / (size_t) E.kv_tok);
+                    } else {
+                        gdp_to_live(E, prom.gdp_base);
+                        const size_t kb = (size_t) prom.pos * (size_t) E.kv_tok;
+                        if (kb) safe_d2d(kv_pool_top - kb, prom.kv_top - kb, kb);
+                        prom.gdp_base = nullptr;
+                        prom.kv_top = kv_pool_top;
+                        prom.cap = r.cap;
+                        prom.bottom = kv_pool_top - (size_t) prom.cap * (size_t) E.kv_tok;
+                        active[0] = std::move(prom);
+                    }
+                    E.pos = active[0].pos; E.spos = active[0].spos; seq = active[0].ids;
+                    E.pool_fit_bytes((size_t) (kv_pool_top - active.back().bottom), true);
+                } else {
+                    active.erase(active.begin() + (ptrdiff_t) idx);
+                    std::vector<int> caps;
+                    for (auto& a : active) caps.push_back(a.cap);
+                    repack_slots(caps);
+                }
+            };
+
+            auto try_admit = [&](const std::string& cmd) -> bool {
+                std::istringstream ss(cmd.substr(5));
+                int rid = 0, max_new = 0;
+                if (!(ss >> rid)) return true;
+                Sampling sp;
+                std::vector<int> ids;
+                std::string emb_path;
+                parse_gen_args(ss, max_new, sp, ids, emb_path);
+                if (ids.empty() || (int) ids.size() + 2 >= E.ctx) {
+                    printf("BERR %d the prompt (%zu tokens) does not fit the context (%d)\n", rid, ids.size(), E.ctx);
+                    fflush(stdout);
+                    return true;
+                }
+                const int new_cap0 = align_cap((int) ids.size() + 4096);
+                if (!active.empty()) {
+                    // Check if adding this request fits inside the VRAM pool alongside active slots
+                    std::vector<int> want_caps;
+                    want_caps.push_back(new_cap0);
+                    for (size_t i = 1; i < active.size(); ++i) want_caps.push_back(active[i].cap);
+                    want_caps.push_back(std::max(active[0].cap, align_cap(active[0].pos + 2048)));
+                    if (pool_bytes_needed(want_caps) > pool_limit_bytes) return false;   // defer until a slot frees up
+                    // Move active[0] to the bottom of the pool so slot 0 is free for fast CUDA-graph prefill!
+                    const int old0_cap = std::max(active[0].cap, align_cap(active[0].pos + 2048));
+                    if (new_cap0 > active[0].cap && active.size() > 1) {
+                        std::vector<int> caps;
+                        caps.push_back(new_cap0);
+                        for (size_t i = 1; i < active.size(); ++i) caps.push_back(active[i].cap);
+                        repack_slots(caps);
+                    } else if (new_cap0 > active[0].cap) {
+                        active[0].cap = new_cap0;
+                        active[0].bottom = kv_pool_top - (size_t) new_cap0 * (size_t) E.kv_tok;
+                    }
+                    uint8_t* new_top = active.back().bottom;
+                    uint8_t* new_kv_bot = new_top - (size_t) old0_cap * (size_t) E.kv_tok;
+                    uint8_t* new_gdp = align_down_256(new_kv_bot - gdp_aligned);
+                    E.pool_fit_bytes((size_t) (kv_pool_top - new_gdp), false);
+                    CK(cudaStreamSynchronize(E.cp));
+                    gdp_from_live(E, new_gdp);
+                    const size_t kb0 = (size_t) active[0].pos * (size_t) E.kv_tok;
+                    if (kb0) safe_d2d(new_top - kb0, kv_pool_top - kb0, kb0);
+                    ActiveReq moved = std::move(active[0]);
+                    moved.cap = old0_cap;
+                    moved.kv_top = new_top;
+                    moved.gdp_base = new_gdp;
+                    moved.bottom = new_gdp;
+                    moved.d = -1; moved.qd.clear();
+                    active.push_back(std::move(moved));
+                    // Slot 0 is now free; clear E.pos/seq so prefill starts cleanly for the new request
+                    E.pos = 0; E.spos = 0; seq.clear(); sn.ok = false;
+                }
+                ActiveReq r;
+                r.rid = rid; r.max_new = max_new; r.sp = sp; r.prompt_len = (int) ids.size();
+                r.rng.seed(sp.has_seed ? sp.seed : std::random_device{}() * 0x9e3779b97f4a7c15ull ^ (uint64_t) Clock::now().time_since_epoch().count());
+                r.cap = active.empty() ? new_cap0 : std::max(new_cap0, active[0].cap);
+                r.kv_top = kv_pool_top; r.gdp_base = nullptr;
+                r.bottom = kv_pool_top - (size_t) r.cap * (size_t) E.kv_tok;
+
+                E.lthr = sp.temp > 0.f ? sp.temp * std::log(std::max(sp.min_p, 1e-4f)) : 0.f;
+                const auto t0 = Clock::now();
+                auto starts_with = [&](const std::vector<int>& a, int n) {
+                    return n > 0 && (int) a.size() >= n && (int) ids.size() > n && std::equal(a.begin(), a.begin() + n, ids.begin());
+                };
+                std::vector<float> img_rows; std::vector<int> img_at;
+                if (!emb_path.empty()) {
+                    FILE* f = fopen(emb_path.c_str(), "rb");
+                    if (f) {
+                        fseek(f, 0, SEEK_END); const long nb = ftell(f); fseek(f, 0, SEEK_SET);
+                        img_rows.resize((size_t) nb / 4);
+                        if (fread(img_rows.data(), 4, img_rows.size(), f) != img_rows.size()) img_rows.clear();
+                        fclose(f);
+                    }
+                    const int n_img = (int) (img_rows.size() / kDim);
+                    img_at.assign(ids.size(), -1);
+                    int ri = 0;
+                    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 10 && ri < n_img) img_at[i] = ri++;
+                    E.img_at = img_at.data(); E.img_at_n = (int64_t) img_at.size(); E.img_emb = img_rows.data();
+                    fprintf(stderr, "images: %d [IMG] rows from %s\n", ri, emb_path.c_str());
+                }
+                const bool solo = active.empty();
+                int keep = 0;
+                if (solo && starts_with(seq, E.pos)) keep = E.pos;
+                else if (solo && sn.ok && starts_with(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
+                else {
+                    const int hit = scache.find_best(ids);
+                    if (hit >= 0) scache.items[(size_t) hit].lru = ++scache.tick;
+                    if (solo) scache.save(E, seq);
+                    if (hit >= 0) {
+                        const int hit2 = scache.find_best(ids);
+                        if (hit2 >= 0) keep = scache.restore(E, hit2, seq, solo);
+                        else E.reset();
+                    } else {
+                        E.reset();
+                    }
+                }
+                if (solo) E.kv_fit((long long) ids.size(), true);
+                seq = ids;
+                auto draft_for = [&](ActiveReq& rq, int t) -> int {
+                    rq.qd.clear();
+                    if (!spec || rq.sp.temp <= 0.f) return E.best_of(t);
+                    rq.qd = dist_of(E.HCd, t - E.head_off, rq.sp);
+                    if (rq.qd.empty()) { const int b = E.best_of(t); rq.qd.push_back({b, 1.0}); return b; }
+                    return draw(rq.qd, rq.rng);
+                };
+                for (size_t i = (size_t) keep; i < ids.size();) {
+                    const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
+                    const bool last = i + (size_t) T == ids.size();
+                    E.nohead = !last; E.commit = true;
+                    E.step(ids.data() + i, T);
+                    E.commit = false;
+                    if (last) r.nx = pick(E, T - 1, r.sp, r.rng);
+                    if (use_mtp && solo) {
+                        if (mtail > 0 && i + (size_t) T + (size_t) mtail < ids.size()) E.mtp_skip(T);
+                        else {
+                            int nt[kMaxT];
+                            for (int t = 0; t < T; ++t) nt[t] = i + (size_t) t + 1 < ids.size() ? ids[i + (size_t) t + 1] : r.nx;
+                            E.mtp_step(nt, T);
+                            if (last) r.d = draft_for(r, T - 1);
+                        }
+                    }
+                    E.nohead = false;
+                    E.pos += T; i += (size_t) T;
+                    if (!last) { printf("BPP %d %zu %zu\n", rid, i, ids.size()); fflush(stdout); }
+                }
+                E.img_at = nullptr; E.img_at_n = 0; E.img_emb = nullptr;
+                r.prompt_ms = ms_since(t0);
+                r.keep = keep;
+                r.pos = E.pos; r.spos = E.spos;
+                r.ids = ids;
+                if (solo) snap_take(E, sn, ids);
+                r.t_gen0 = Clock::now();
+                // Place into active[0]
+                if (solo) active.push_back(std::move(r));
+                else active[0] = std::move(r);
+                // Emit first token
+                ActiveReq& a0 = active[0];
+                bool done_now = false;
+                if (a0.nx == kEos) { a0.fin = "stop"; done_now = true; }
+                else {
+                    printf("BT %d %d\n", a0.rid, a0.nx); fflush(stdout);
+                    ++a0.produced; a0.ids.push_back(a0.nx);
+                    if (a0.produced >= a0.max_new) { a0.fin = "length"; done_now = true; }
+                    else if (in.take_bstop(a0.rid)) { a0.fin = "stop"; done_now = true; }
+                }
+                if (done_now) finish_slot(0);
+                return true;
+            };
+
+            auto admit_pending = [&]() {
+                while ((int) active.size() < max_batch) {
+                    std::string next_cmd;
+                    if (!deferred.empty()) {
+                        next_cmd = std::move(deferred.front());
+                        deferred.pop_front();
+                    } else if (in.peek_is_bgen()) {
+                        if (!in.try_next(next_cmd)) break;
+                    } else {
+                        break;
+                    }
+                    if (!try_admit(next_cmd)) {
+                        deferred.push_front(std::move(next_cmd));
+                        break;
+                    }
+                }
+            };
+
+            admit_pending();
+            while (!active.empty()) {
+                if (active.size() == 1) {
+                    // Exact fast B == 1 path with MTP (~100-110 tok/s)
+                    ActiveReq& a = active[0];
+                    if (a.pos + 3 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
+                    E.pos = a.pos; E.spos = a.spos;
+                    E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
+                    const int T = use_mtp && a.d >= 0 ? 2 : 1, tk[2] = {a.nx, a.d};
+                    E.step(tk, T);
+                    int s0; bool acc;
+                    if (T == 2 && spec && a.sp.temp > 0.f && !a.qd.empty()) {
+                        auto p = dist_of(E.HC, 0, a.sp);
+                        if (p.empty()) p.push_back({E.best_of(0), 1.0});
+                        double pd = 0, qv = 0;
+                        for (auto& x : p) if (x.first == a.d) pd = x.second;
+                        for (auto& x : a.qd) if (x.first == a.d) qv = x.second;
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(a.rng);
+                        acc = qv > 0 && u * qv < pd;
+                        if (acc) s0 = a.d;
+                        else {
+                            double tot = 0;
+                            for (auto& x : p) {
+                                double qx = 0;
+                                for (auto& y : a.qd) if (y.first == x.first) { qx = y.second; break; }
+                                x.second = std::max(0.0, x.second - qx); tot += x.second;
+                            }
+                            if (tot <= 0) s0 = draw(dist_of(E.HC, 0, a.sp).empty() ? p : dist_of(E.HC, 0, a.sp), a.rng);
+                            else { for (auto& x : p) x.second /= tot; s0 = draw(p, a.rng); }
+                        }
+                    } else {
+                        s0 = pick(E, 0, a.sp, a.rng);
+                        acc = T == 2 && s0 == a.d;
+                    }
+                    if (T == 2) { ++a.n_dr; a.n_ac += acc; }
+                    auto emit_b1 = [&](int tk_out) -> bool {
+                        if (tk_out == kEos) { a.fin = "stop"; return false; }
+                        printf("BT %d %d\n", a.rid, tk_out); fflush(stdout);
+                        ++a.produced; a.ids.push_back(tk_out);
+                        if (a.produced >= a.max_new) { a.fin = "length"; return false; }
+                        if (in.take_bstop(a.rid)) { a.fin = "stop"; return false; }
+                        return true;
+                    };
+                    auto draft_b1 = [&](int t) -> int {
+                        a.qd.clear();
+                        if (!spec || a.sp.temp <= 0.f) return E.best_of(t);
+                        a.qd = dist_of(E.HCd, t - E.head_off, a.sp);
+                        if (a.qd.empty()) { const int b = E.best_of(t); a.qd.push_back({b, 1.0}); return b; }
+                        return draw(a.qd, a.rng);
+                    };
+                    bool alive = true;
+                    if (T == 2 && acc) {
+                        const int s1 = pick(E, 1, a.sp, a.rng), dd = a.d, nt[2] = {a.d, s1};
+                        E.mtp_step(nt, 2);
+                        E.pos += 2; a.pos = E.pos; a.spos = E.spos; a.nx = s1; a.d = draft_b1(1);
+                        alive = emit_b1(dd) && emit_b1(s1);
+                    } else {
+                        if (use_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); a.d = draft_b1(0); }
+                        E.pos += 1; a.pos = E.pos; a.spos = E.spos; a.nx = s0;
+                        alive = emit_b1(s0);
+                    }
+                    if (!alive) finish_slot(0);
+                    admit_pending();
+                } else {
+                    // True parallel batched decode (B = 2..max_batch): 1 token per active agent simultaneously!
+                    const int B = (int) active.size();
+                    // Check if any slot needs KV cap growth before stepping
+                    bool need_repack = false;
+                    std::vector<int> caps(B);
+                    for (int i = 0; i < B; ++i) {
+                        caps[i] = active[(size_t) i].cap;
+                        if (active[(size_t) i].pos + 2 >= caps[i]) {
+                            caps[i] = align_cap(active[(size_t) i].pos + 4096);
+                            need_repack = true;
+                        }
+                    }
+                    if (need_repack && pool_bytes_needed(caps) <= pool_limit_bytes) repack_slots(caps);
+                    Engine::BatchSlot bs[Engine::kMaxBatch];
+                    int tok[Engine::kMaxBatch];
+                    float min_lthr = 0.f;
+                    for (int i = 0; i < B; ++i) {
+                        auto& a = active[(size_t) i];
+                        tok[i] = a.nx;
+                        bs[i].pos = a.pos;
+                        bs[i].spos = a.spos;
+                        bs[i].kv_base = a.kv_top - (size_t) E.kv_tok;
+                        bs[i].gdp_base = a.gdp_base;
+                        const float lt = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
+                        if (lt < min_lthr) min_lthr = lt;
+                    }
+                    E.lthr = min_lthr;
+                    E.step_batch(tok, B, bs);
+                    std::vector<size_t> done_idx;
+                    for (int i = 0; i < B; ++i) {
+                        auto& a = active[(size_t) i];
+                        a.pos += 1; a.spos = a.pos;
+                        const int s0 = pick(E, i, a.sp, a.rng);
+                        a.nx = s0;
+                        if (s0 == kEos) { a.fin = "stop"; done_idx.push_back((size_t) i); }
+                        else {
+                            printf("BT %d %d\n", a.rid, s0);
+                            ++a.produced; a.ids.push_back(s0);
+                            if (a.produced >= a.max_new || a.pos + 2 >= E.ctx) { a.fin = "length"; done_idx.push_back((size_t) i); }
+                            else if (in.take_bstop(a.rid)) { a.fin = "stop"; done_idx.push_back((size_t) i); }
+                        }
+                    }
+                    fflush(stdout);
+                    // Remove finished slots from highest index down to lowest
+                    for (size_t k = done_idx.size(); k-- > 0;) finish_slot(done_idx[k]);
+                    admit_pending();
+                }
+            }
+            E.cpu->awake(false);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) { printf("ERR unknown command\n"); fflush(stdout); continue; }
         std::istringstream ss(line.substr(4));
         std::string w;
