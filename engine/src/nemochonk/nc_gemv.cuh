@@ -932,11 +932,16 @@ template <int B, int T, int ACT>
 inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     static const int v = getenv("NC_GV1") ? 1 : 2;
     if (v == 2) {
-        // NC_GVQ: int8-x dp4a GEMV on short prompt windows (T >= 4: -20%..-30%); decode (T <= 3) keeps exact FP32 x
-        // to preserve MTP draft acceptance and 4-bit head accuracy.
-        static const int gvq = getenv("NC_GVQ") ? atoi(getenv("NC_GVQ")) : 1;
+        // NC_GVQ: int8-x dp4a GEMV.
+        //   1: T >= 4 & cols <= 4096 (short prompt windows)
+        //   2: all B <= 8 (including 4-bit head)
+        //   3 (default): B == 8 for T >= 2 (8-bit trunk dp4a: 4x smaller smem + 4x fewer ALU ops, preserves 4-bit head FP32)
+        //                plus T >= 4 & cols <= 4096 for B < 8.
+        static const int gvq = getenv("NC_GVQ") ? atoi(getenv("NC_GVQ")) : 3;
         if constexpr (B <= 8) {
-            const bool want = gvq == 2 || (gvq == 1 && T >= 4 && cols <= 4096);
+            const bool want = gvq == 2
+                || (gvq == 1 && T >= 4 && cols <= 4096)
+                || (gvq == 3 && ((B == 8 && T >= 2 && cols <= 12288) || (T >= 4 && cols <= 4096)));
             const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
             if (want && xbytes <= 49152) { gemv2q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
         }
