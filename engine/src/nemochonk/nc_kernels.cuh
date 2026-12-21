@@ -389,6 +389,149 @@ __device__ __forceinline__ void ik_dims8(const __half* IK, long long n, int d, f
         for (int j = 0; j < 4; ++j) { const float2 t = __half22float2(h[j]); f[2 * j] = t.x; f[2 * j + 1] = t.y; }
     }
 }
+struct BatchGdpPtrs { float *S[4], *R[4], *Q[4]; };
+struct BatchKvPtrs  { uint8_t* base[4]; };
+/// Parallel batched k_conv for B concurrent decode slots (1 token each, RING_OUT=true): grid = B * kHeads.
+__global__ void k_conv_b(BatchGdpPtrs bp, const float* __restrict__ lin_all, const float4* __restrict__ cw, const float* __restrict__ Alog,
+                         const float* __restrict__ dtb, const Ctl* C_b) {
+    const int b = blockIdx.x / kHeads, h = blockIdx.x % kHeads, i = threadIdx.x;
+    const int pos = C_b[b].pos, rp = pos & (kRing - 1);
+    float* __restrict__ raw = bp.R[b];
+    const float* __restrict__ lin = lin_all + (size_t) b * kRaw;
+    __shared__ float s[4][4];
+    const float* r[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q = pos - 3 + j;
+        r[j] = q >= pos ? lin : raw + (size_t) (q & (kRing - 1)) * kRaw;
+    }
+    float* o = bp.Q[b] + (size_t) rp * kQkvRow + h * kQkv;
+    float* rw = raw + (size_t) rp * kRaw;
+    const auto cv = [&](int c) {
+        const float4 w = cw[c];
+        const float x3 = r[3][c];
+        rw[c] = x3;
+        return silu(r[0][c] * w.x + r[1][c] * w.y + r[2][c] * w.z + x3 * w.w);
+    };
+    float v[4], n[4];
+    v[0] = cv(h * kKd + i);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) v[1 + j] = cv(3072 + h * 384 + j * 128 + i);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) n[j] = warp_sum(v[j] * v[j]);
+    if ((i & 31) == 0)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s[i >> 5][j] = n[j];
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[j * 128 + i] = v[j] * rsqrtf(s[0][j] + s[1][j] + s[2][j] + s[3][j] + 1e-6f);
+    if (i < kVd)
+#pragma unroll
+        for (int j = 0; j < 3; ++j) o[512 + j * 64 + i] = cv(12288 + h * 192 + j * 64 + i);
+    if (i == 64) {
+        const float a = r[3][kRawA + h] + dtb[h];
+        const float sp = a > 20.f ? a : log1pf(expf(a));
+        o[704] = expf(-expf(Alog[h]) * sp);
+    }
+    if (i >= 65 && i < 68) o[640 + i] = 1.f / (1.f + expf(-r[3][kRawB + h * 3 + i - 65]));
+}
+/// Parallel batched k_scan for B concurrent decode slots (1 token each, committed): grid = B * kHeads.
+__global__ void k_scan_b(BatchGdpPtrs bp, const float* __restrict__ lin_all, const float* __restrict__ onorm, const Ctl* C_b, float* __restrict__ y_all) {
+    const int b = blockIdx.x / kHeads, h = blockIdx.x % kHeads, id = threadIdx.x, w = id >> 5, l = id & 31;
+    const int spos = C_b[b].spos, pos = C_b[b].pos;
+    __shared__ float o[kVd];
+    float4* Sh = (float4*) (bp.S[b] + (size_t) h * kVd * kKd);
+    const float* __restrict__ qkv = bp.Q[b];
+    const float* __restrict__ lin = lin_all + (size_t) b * kRaw;
+    float* __restrict__ y = y_all + (size_t) b * 1536;
+    float4 S[8];
+    float p[8];
+#pragma unroll
+    for (int a = 0; a < 8; ++a) S[a] = Sh[(w * 8 + a) * 32 + l];
+    const int end = pos + 1;
+    for (int q = spos; q < end; ++q) {
+        const float* e = qkv + (size_t) (q & (kRing - 1)) * kQkvRow + h * kQkv;
+        const float dec = e[704];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float be = e[705 + j];
+            const float4 k = ((const float4*) (e + 128 + j * 128))[l];
+            if (j == 0)
+#pragma unroll
+                for (int a = 0; a < 8; ++a) { S[a].x *= dec; S[a].y *= dec; S[a].z *= dec; S[a].w *= dec; }
+            st_mul(S, k, p);
+#pragma unroll
+            for (int a = 0; a < 8; ++a) {
+                const float d = (e[512 + j * 64 + w * 8 + a] - p[a]) * be;
+                S[a].x = fmaf(d, k.x, S[a].x); S[a].y = fmaf(d, k.y, S[a].y);
+                S[a].z = fmaf(d, k.z, S[a].z); S[a].w = fmaf(d, k.w, S[a].w);
+            }
+        }
+        if (q == pos - 1 || q == end - 1)
+#pragma unroll
+            for (int a = 0; a < 8; ++a) Sh[(w * 8 + a) * 32 + l] = S[a];
+        if (q < pos) continue;
+        const float4 k = ((const float4*) e)[l];
+        st_mul(S, k, p);
+        if (l < 8) {
+            const float g = lin[kRawGate + h * kVd + w * 8 + l];
+            o[w * 8 + l] = p[l] * 0.08838834764831845f * silu(g);
+        }
+        __syncthreads();
+        float m2 = id < 64 ? o[id] * o[id] : 0.f;
+        m2 = warp_sum(m2);
+        __shared__ float m[2];
+        if (id < 64 && l == 0) m[w] = m2;
+        __syncthreads();
+        if (id < 64) y[h * kVd + id] = o[id] * rsqrtf((m[0] + m[1]) / kVd + kEps) * onorm[h * kVd + id];
+        __syncthreads();
+    }
+}
+/// Parallel batched k_kvput for B concurrent decode slots (1 token each): grid = B, 128 threads.
+__global__ void k_kvput_b(const float* __restrict__ raw, int ldr, const float* __restrict__ kn, const float* __restrict__ kb,
+                          const Ctl* C_b, BatchKvPtrs kp) {
+    const int b = blockIdx.x, i = threadIdx.x, pos = C_b[b].pos;
+    __shared__ float s[4][2], mx[4][3];
+    const float* r = raw + (size_t) b * ldr + 4096;
+    const float x = r[512 + i];
+    const float a = warp_sum(x), bb = warp_sum(x * x);
+    if ((i & 31) == 0) s[i >> 5][0] = a, s[i >> 5][1] = bb;
+    __syncthreads();
+    const float mean = (s[0][0] + s[1][0] + s[2][0] + s[3][0]) / 128.f;
+    const float var = (s[0][1] + s[1][1] + s[2][1] + s[3][1]) / 128.f - mean * mean;
+    const float ik = (x - mean) * rsqrtf(fmaxf(var, 0.f) + 1e-6f) * kn[i] + kb[i];
+    const long long row = (long long) pos * c_kvs;
+    uint8_t* base = kp.base[b];
+    if (!c_kv8) {
+        __half* K = (__half*) base;
+        __half* V = (__half*) (base + 512);
+        __half* IK = (__half*) (base + 1024);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            K[row + j * 128 + i] = __float2half(r[j * 128 + i]);
+            V[row + j * 128 + i] = __float2half(r[256 + j * 128 + i]);
+        }
+        IK[row + i] = __float2half(ik);
+        return;
+    }
+    const float k0 = r[i], k1 = r[128 + i], v0 = r[256 + i], v1 = r[384 + i];
+    float m[3] = {fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(v0), fabsf(v1)), fabsf(ik)};
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m[j] = fmaxf(m[j], __shfl_xor_sync(0xffffffffu, m[j], o));
+    if ((i & 31) == 0) mx[i >> 5][0] = m[0], mx[i >> 5][1] = m[1], mx[i >> 5][2] = m[2];
+    __syncthreads();
+    float sc[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) sc[j] = fmaxf(fmaxf(mx[0][j], mx[1][j]), fmaxf(mx[2][j], mx[3][j])) / 127.f;
+    int8_t* p = (int8_t*) base + row;
+    auto q8 = [](float v, float scv) { return (int8_t) __float2int_rn(scv > 0.f ? fminf(fmaxf(v / scv, -127.f), 127.f) : 0.f); };
+    p[i] = q8(k0, sc[0]); p[128 + i] = q8(k1, sc[0]);
+    p[256 + i] = q8(v0, sc[1]); p[384 + i] = q8(v1, sc[1]);
+    p[512 + i] = q8(ik, sc[2]);
+    if (i < 3) ((float*) (p + 640))[i] = sc[i];
+}
 /// Stores the window's k, v and indexer keys (LayerNorm) at their positions.
 __global__ void k_kvput(const float* __restrict__ raw, int ldr, const float* __restrict__ kn, const float* __restrict__ kb, const Ctl* C,
                         __half* __restrict__ K, __half* __restrict__ V, __half* __restrict__ IK) {

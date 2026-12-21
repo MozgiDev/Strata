@@ -1163,17 +1163,19 @@ struct Engine {
     void mixer_batch(Layer& l, const float* x, int B, const BatchSlot* bs) {
         if (l.mix == 'M') {
             gv(l.in, 0, x, kDim, rawlin, kRaw, B);
+            BatchGdpPtrs bp{};
             for (int i = 0; i < B; ++i) {
-                float *Si = l.S, *Ri = l.raw, *Qi = l.qkv;
                 if (bs[i].gdp_base) {
                     uint8_t* g = bs[i].gdp_base + (size_t) l.gi * kGdpLayer;
-                    Si = (float*) g;
-                    Ri = (float*) (g + kGdpS);
-                    Qi = (float*) (g + kGdpS + kGdpR);
+                    bp.S[i] = (float*) g;
+                    bp.R[i] = (float*) (g + kGdpS);
+                    bp.Q[i] = (float*) (g + kGdpS + kGdpR);
+                } else {
+                    bp.S[i] = l.S; bp.R[i] = l.raw; bp.Q[i] = l.qkv;
                 }
-                k_conv<true><<<kHeads, 128, 0, st>>>(Ri, rawlin + (size_t) i * kRaw, l.conv, l.alog, l.dtb, C_b + i, Qi);
-                k_scan<<<kHeads, 256, 0, st>>>(Si, Qi, nullptr, rawlin + (size_t) i * kRaw, l.onorm, C_b + i, 1, att + (size_t) i * 1536);
             }
+            k_conv_b<<<B * kHeads, 128, 0, st>>>(bp, rawlin, l.conv, l.alog, l.dtb, C_b);
+            k_scan_b<<<B * kHeads, 256, 0, st>>>(bp, rawlin, l.onorm, C_b, att);
             gv(l.out, 0, att, 1536, mix, kDim, B);
         } else {
             gv(l.in, 0, x, kDim, mq, kMqaRows, B);
@@ -1188,12 +1190,14 @@ struct Engine {
             static const bool idxq = env_int("NC_IDXQ", 1) != 0;
             static const int asub = env_int("NC_ATT_SUB", 4);
             static const bool attq = env_int("NC_ATTQ", 1) != 0;
+            BatchKvPtrs kp{};
+            for (int i = 0; i < B; ++i) kp.base[i] = bs[i].kv_base + (size_t) l.ai * kv_row;
+            k_kvput_b<<<B, 128, 0, st>>>(mq, kMqaRows, l.ikn, l.ikb, C_b, kp);
             for (int i = 0; i < B; ++i) {
-                uint8_t* kb = bs[i].kv_base + (size_t) l.ai * kv_row;
+                uint8_t* kb = kp.base[i];
                 __half* Ki = (__half*) kb;
                 __half* Vi = (__half*) (kb + (kv8 ? 256 : 512));
                 __half* IKi = (__half*) (kb + (kv8 ? 512 : 1024));
-                k_kvput<<<1, 128, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, l.ikn, l.ikb, C_b + i, Ki, Vi, IKi);
                 if (bs[i].pos + 1 > kTopAtt) {
                     if (it16 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
                     else if (it16) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
