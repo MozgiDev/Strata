@@ -278,6 +278,89 @@ void gdp_to_live(Engine& E, const uint8_t* src_vram) {
     }
 }
 
+/// Zero-VRAM prompt/history n-gram lookup drafter (inspired by Strata ncx_spec2.inc).
+/// Tracks the last 64k tokens with O(1) incremental sync and proposes up to kLookMax tokens whenever the
+/// recent 3..6 tokens match an earlier span (code edits, JSON, tool calls, quotes). 100% lossless via exact verification.
+struct SuffixDrafter {
+    static constexpr int kOrder = 4, kLong = 6, kSlots = 4, kMaxIndex = 65536;
+    struct PosList {
+        int pos[kSlots];
+        uint8_t cnt = 0, head = 0;
+        void push(int p) { pos[head] = p; head = (uint8_t) ((head + 1) & (kSlots - 1)); if (cnt < kSlots) ++cnt; }
+    };
+    std::unordered_map<uint64_t, PosList> idx4, idx6;
+    size_t synced = 0;
+    int cur = -1;   // live cursor in `h`: next predicted index if valid
+
+    static uint64_t mix(uint64_t x) {
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+        return x;
+    }
+    static uint64_t hash_n(const int* p, int n) {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (int i = 0; i < n; ++i) h = mix(h ^ (uint32_t) p[i]) + (uint64_t) i;
+        return h;
+    }
+    void init(const std::vector<int>& h) {
+        idx4.clear(); idx6.clear(); cur = -1;
+        const size_t n = h.size();
+        const size_t start = n > (size_t) kMaxIndex ? n - (size_t) kMaxIndex : 0;
+        synced = start;
+        if (n > start + 16) { idx4.reserve(n - start); idx6.reserve(n - start); }
+        sync(h);
+    }
+    void sync(const std::vector<int>& h) {
+        for (; synced + 1 < h.size(); ++synced) {
+            if (synced + 1 >= (size_t) kOrder) idx4[hash_n(h.data() + synced + 1 - kOrder, kOrder)].push((int) synced);
+            if (synced + 1 >= (size_t) kLong)  idx6[hash_n(h.data() + synced + 1 - kLong,  kLong )].push((int) synced);
+        }
+    }
+    /// Proposes 3 (T=4) or 7 (T=8) continuation tokens matching a >=4-gram suffix of `h` (avoids T=5/6/7 graph capture).
+    int propose(const std::vector<int>& h, int max_k, int* out) {
+        sync(h);
+        const int sz = (int) h.size();
+        if (sz < kOrder + 1 || max_k < 3) return 0;
+        // Fast path: live cursor riding a verified match -> propose 7 (T=8) if available, else 3 (T=4)
+        if (cur >= kOrder && cur < sz - 1 && h[(size_t) (cur - 1)] == h.back()) {
+            const int avail = std::min(max_k, sz - 1 - cur);
+            const int take = avail >= 7 ? 7 : (avail >= 3 ? 3 : 0);
+            if (take > 0) {
+                for (int i = 0; i < take; ++i) out[i] = h[(size_t) (cur + i)];
+                return take;
+            }
+        }
+        cur = -1;
+        int best_end = -1, best_mlen = 0;
+        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl, int ord) {
+            if (sz < ord + 1) return;
+            auto it = tbl.find(hash_n(h.data() + sz - ord, ord));
+            if (it == tbl.end()) return;
+            const PosList& pl = it->second;
+            for (int s = 0; s < pl.cnt; ++s) {
+                const int end = pl.pos[(pl.head + kSlots - 1 - s) & (kSlots - 1)];
+                if (end >= sz - 2 || end < ord - 1) continue;
+                int ml = 0;
+                while (ml < 32 && end - ml >= 0 && sz - 1 - ml >= 0 && h[(size_t) (end - ml)] == h[(size_t) (sz - 1 - ml)]) ++ml;
+                if (ml >= ord && (ml > best_mlen || (ml == best_mlen && end > best_end))) {
+                    best_mlen = ml; best_end = end;
+                }
+            }
+        };
+        scan(idx6, kLong);
+        if (best_mlen < kLong) scan(idx4, kOrder);
+        if (best_end < 0 || best_mlen < kOrder) return 0;
+        const int avail = std::min(max_k, sz - 1 - (best_end + 1));
+        const int take = (best_mlen >= kLong && avail >= 7) ? 7 : (avail >= 3 ? 3 : 0);
+        if (take == 0) return 0;
+        cur = best_end + 1;
+        for (int i = 0; i < take; ++i) out[i] = h[(size_t) (cur + i)];
+        return take;
+    }
+    void advance(int accepted) {
+        if (cur >= 0) cur += accepted;
+    }
+};
+
 struct ActiveReq {
     int rid = 0, max_new = 0;
     Sampling sp;
@@ -291,6 +374,8 @@ struct ActiveReq {
     std::vector<std::pair<int, double>> qd, qd2, qd3;
     float d2_ema = 0.5f, d3_ema = 0.45f;
     int d2_skip = 0, d3_skip = 0;
+    SuffixDrafter look;
+    bool look_init = false;
     int produced = 0, prompt_len = 0, keep = 0, n_dr = 0, n_ac = 0;
     double prompt_ms = 0.0;
     Clock::time_point t_gen0;
@@ -668,15 +753,15 @@ int serve(Engine& E, int win) {
             admit_pending();
             while (!active.empty()) {
                 if (active.size() == 1) {
-                    // Exact fast B == 1 path with adaptive MTP depth-1/2/3 (100-130+ tok/s, 100% exact speculative sampling)
+                    // Exact fast B == 1 path with SuffixDrafter (LOOK, 0 VRAM, up to 7 drafts) + adaptive MTP depth-1/2/3
                     static const int mtp_k = env_int("NC_MTP_K", 2);
+                    static const bool use_look = env_int("NC_LOOK", 1) != 0;
+                    static const int look_max = std::max(2, std::min(7, env_int("NC_LOOK_MAX", 7)));
                     ActiveReq& a = active[0];
-                    if (a.pos + 5 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
+                    if (a.pos + 9 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
                     E.pos = a.pos; E.spos = a.spos;
                     E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
-                    const int T = use_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? (mtp_k >= 3 && a.d3 >= 0 ? 4 : 3) : 2) : 1;
-                    const int tk[4] = {a.nx, a.d, a.d2, a.d3};
-                    E.step(tk, T);
+
                     auto verify_one = [&](int row, int dr, const std::vector<std::pair<int, double>>& qv_dist, int& out_s, bool& out_acc) {
                         if (spec && a.sp.temp > 0.f && !qv_dist.empty()) {
                             auto p = dist_of(E.HC, row, a.sp);
@@ -732,6 +817,64 @@ int serve(Engine& E, int win) {
                             }
                         }
                     };
+
+                    // Try zero-VRAM SuffixDrafter (LOOK) first: if it finds >= 2 matching continuation tokens, verify up to 7 in one step!
+                    int lbuf[8];
+                    int lk = 0;
+                    if (use_look) {
+                        if (!a.look_init) { a.look.init(a.ids); a.look_init = true; }
+                        const int room = std::min(look_max, std::max(0, a.max_new - a.produced - 1));
+                        if (room >= 2) lk = a.look.propose(a.ids, room, lbuf);
+                    }
+                    if (lk >= 2) {
+                        int tk[8];
+                        tk[0] = a.nx;
+                        for (int i = 0; i < lk; ++i) tk[i + 1] = lbuf[i];
+                        const int T = lk + 1;
+                        E.step(tk, T);
+                        int out_toks[8];
+                        int n_out = 0;
+                        int n_acc = 0;
+                        std::vector<std::pair<int, double>> q1(1);
+                        for (int r = 0; r < lk; ++r) {
+                            int s_r = 0; bool ok = false;
+                            q1[0] = {lbuf[r], 1.0};
+                            verify_one(r, lbuf[r], q1, s_r, ok);
+                            ++a.n_dr; a.n_ac += ok;
+                            out_toks[n_out++] = s_r;
+                            if (!ok) break;
+                            ++n_acc;
+                        }
+                        if (n_acc == lk) out_toks[n_out++] = pick(E, lk, a.sp, a.rng);
+                        a.look.advance(n_out);
+                        if (n_acc < lk) a.look.cur = -1;
+                        // Check if suffix cursor still has a continuation; if so, skip mtp_step (~0.01 ms kvzero), else prime MTP!
+                        bool alive = true;
+                        for (int i = 0; i < n_out && alive; ++i) alive = emit_b1(out_toks[i]);
+                        int next_lk = 0;
+                        if (alive && use_look && a.max_new - a.produced > 2) {
+                            int tmp_l[8];
+                            next_lk = a.look.propose(a.ids, std::min(look_max, a.max_new - a.produced - 1), tmp_l);
+                        }
+                        if (use_mtp) {
+                            if (next_lk >= 2 || !alive) {
+                                E.mtp_skip(n_out);
+                                a.d = -1; a.qd.clear(); a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
+                            } else {
+                                E.mtp_step(out_toks, n_out);
+                                a.d = draft_into(n_out - 1, a.qd);
+                            }
+                        }
+                        E.pos += n_out; a.pos = E.pos; a.spos = E.spos; a.nx = out_toks[n_out - 1];
+                        if (alive && use_mtp && next_lk < 2) maybe_chain_drafts(n_out - 1);
+                        if (!alive) finish_slot(0);
+                        admit_pending();
+                        continue;
+                    }
+
+                    const int T = use_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? (mtp_k >= 3 && a.d3 >= 0 ? 4 : 3) : 2) : 1;
+                    const int tk[4] = {a.nx, a.d, a.d2, a.d3};
+                    E.step(tk, T);
                     int s0 = 0; bool acc0 = false;
                     if (T >= 2) { verify_one(0, a.d, a.qd, s0, acc0); ++a.n_dr; a.n_ac += acc0; }
                     else s0 = pick(E, 0, a.sp, a.rng);
