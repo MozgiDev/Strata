@@ -790,10 +790,10 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
 
     const uint32_t b0 = bin0_s;
     if (eq0_cnt <= kTieMax && b0 > 0u && b0 < 4095u) {
-        // Fast 2-scan path: float4 reads + warp-aggregated emit for > b0 and gather for == b0
-        auto emit_one = [&](int idx, uint32_t u, uint32_t b) {
-            const bool gt = b > b0;
-            const bool eqb = b == b0;
+        // Fast 2-scan path: float4 reads + warp-aggregated emit for > b0 and gather for == b0 (full-warp convergent)
+        auto emit_one = [&](int idx, uint32_t u, uint32_t b, bool valid) {
+            const bool gt = valid && b > b0;
+            const bool eqb = valid && b == b0;
             const unsigned mg = __ballot_sync(0xffffffffu, gt);
             if (mg) {
                 int base = 0;
@@ -809,13 +809,18 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
                 if (eqb) { const int k = base + __popc(me & ((1u << lane) - 1u)); tie_n[k] = idx; tie_u[k] = u; }
             }
         };
-        for (int i = id; i < nk4; i += 1024) {
-            const float4 v = __ldg((const float4*) s + i);
-            const uint32_t u0 = ord_key(v.x), u1 = ord_key(v.y), u2 = ord_key(v.z), u3 = ord_key(v.w);
-            emit_one(i * 4 + 0, u0, zoom_bin(u0));
-            emit_one(i * 4 + 1, u1, zoom_bin(u1));
-            emit_one(i * 4 + 2, u2, zoom_bin(u2));
-            emit_one(i * 4 + 3, u3, zoom_bin(u3));
+        const int nk4_w = (nk4 + 31) & ~31;
+        for (int i = id; i < nk4_w; i += 1024) {
+            const bool valid = i < nk4;
+            uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+            if (valid) {
+                const float4 v = __ldg((const float4*) s + i);
+                u0 = ord_key(v.x); u1 = ord_key(v.y); u2 = ord_key(v.z); u3 = ord_key(v.w);
+            }
+            emit_one(i * 4 + 0, u0, valid ? zoom_bin(u0) : 0u, valid);
+            emit_one(i * 4 + 1, u1, valid ? zoom_bin(u1) : 0u, valid);
+            emit_one(i * 4 + 2, u2, valid ? zoom_bin(u2) : 0u, valid);
+            emit_one(i * 4 + 3, u3, valid ? zoom_bin(u3) : 0u, valid);
         }
         if (nk4 * 4 < nk) {
             const int n = nk4 * 4 + id;

@@ -1061,13 +1061,13 @@ struct Engine {
         }
         const int key = T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0);
         if (T > kHeadRows) {
-            // a long window, segment by segment: blocks up to the next MoE block are queued before the host serves a layer
-            // every segment's graph exists before the first launch: building one while the card waits for the host
-            // could wait for the card (the window would never end)
+            // a long window, segment by segment: never launch past the current MoE block before serving it, so a WDDM
+            // cudaGraphLaunch flush can never block behind an unserved k_moe_fin (AB-BA deadlock); every segment's graph
+            // exists before the first launch so building one cannot wait for the card either.
             prepare_segs(key, T);
             int next = 0;
             auto upto = [&](int s) { while (next <= s) launch_seg(key, next++, T); };
-            for (int m = 0; m < n_moe - 1; ++m) { upto(m + 1 < n_moe - 1 ? moe_block[(size_t) m + 1] : 40); serve_moe(m, T); }
+            for (int m = 0; m < n_moe - 1; ++m) { upto(moe_block[(size_t) m]); serve_moe(m, T); }
             upto(40);
         } else {
             launch(key, T);
