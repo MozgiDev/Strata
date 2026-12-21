@@ -115,6 +115,109 @@ void snap_restore(Engine& E, const Snap& sn) {
     E.spos = sn.spos; E.pos = sn.pos;
 }
 
+/// Saved conversation session in host RAM (all 32 GDP recurrent states + 9 MQA KV layers) for instant agent switching.
+struct HostSession {
+    std::vector<int> ids;           // exact length == pos
+    int pos = 0, spos = 0;
+    std::vector<uint8_t> gdp;       // 32 layers x (S + raw + qkv)
+    std::vector<uint8_t> kv;        // pos * kv_tok bytes (contiguous VRAM slice)
+    uint64_t lru = 0;
+    size_t bytes() const { return gdp.size() + kv.size() + ids.size() * sizeof(int); }
+};
+struct SessionCache {
+    std::vector<HostSession> items;
+    size_t max_bytes = 0;
+    int max_items = 0;
+    uint64_t tick = 0;
+    void init() {
+        max_items = env_int("NC_SESSIONS", 8);
+        max_bytes = (size_t) std::max(0, env_int("NC_SESSIONS_MB", 4096)) << 20;
+    }
+    size_t total_bytes() const {
+        size_t s = 0;
+        for (auto& x : items) s += x.bytes();
+        return s;
+    }
+    static size_t gdp_bytes(const Engine& E) {
+        size_t n = 0;
+        const size_t per = sizeof(float) * ((size_t) kHeads * kVd * kKd + (size_t) kRing * kRaw + (size_t) kRing * kQkvRow);
+        for (auto& l : E.L) if (l.S) n += per;
+        return n;
+    }
+    void evict_for(size_t need) {
+        while (!items.empty() && ((int) items.size() >= max_items || total_bytes() + need > max_bytes)) {
+            auto it = std::min_element(items.begin(), items.end(), [](const HostSession& a, const HostSession& b) { return a.lru < b.lru; });
+            items.erase(it);
+        }
+    }
+    void save(Engine& E, const std::vector<int>& seq) {
+        if (max_items <= 0 || max_bytes == 0 || E.pos < 32 || (int) seq.size() < E.pos) return;
+        const size_t gb = gdp_bytes(E), kb = (size_t) E.pos * (size_t) E.kv_tok;
+        if (gb + kb > max_bytes) return;
+        // Replace an existing session if it is a prefix of this one (same agent advancing turns) or identical
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].pos <= E.pos && std::equal(items[i].ids.begin(), items[i].ids.end(), seq.begin())) {
+                items.erase(items.begin() + (ptrdiff_t) i);
+                break;
+            }
+        }
+        evict_for(gb + kb);
+        HostSession s;
+        s.ids.assign(seq.begin(), seq.begin() + E.pos);
+        s.pos = E.pos; s.spos = E.spos; s.lru = ++tick;
+        s.gdp.resize(gb);
+        uint8_t* dst = s.gdp.data();
+        const size_t bS = sizeof(float) * kHeads * kVd * kKd;
+        const size_t bR = sizeof(float) * kRing * kRaw;
+        const size_t bQ = sizeof(float) * kRing * kQkvRow;
+        for (auto& l : E.L) {
+            if (!l.S) continue;
+            CK(cudaMemcpy(dst, l.S, bS, cudaMemcpyDeviceToHost)); dst += bS;
+            CK(cudaMemcpy(dst, l.raw, bR, cudaMemcpyDeviceToHost)); dst += bR;
+            CK(cudaMemcpy(dst, l.qkv, bQ, cudaMemcpyDeviceToHost)); dst += bQ;
+        }
+        s.kv.resize(kb);
+        const uint8_t* kv_src = E.kv_elastic ? (E.pool + (size_t) E.slots * kRec - kb) : (const uint8_t*) E.kv;
+        CK(cudaMemcpy(s.kv.data(), kv_src, kb, cudaMemcpyDeviceToHost));
+        items.push_back(std::move(s));
+    }
+    /// Finds the cached session with the longest exact prefix matching `ids` (strictly shorter than ids.size()).
+    int find_best(const std::vector<int>& ids) const {
+        int best = -1, best_len = 0;
+        for (int i = 0; i < (int) items.size(); ++i) {
+            const auto& s = items[(size_t) i];
+            if (s.pos > best_len && s.pos < (int) ids.size() && std::equal(s.ids.begin(), s.ids.end(), ids.begin())) {
+                best = i; best_len = s.pos;
+            }
+        }
+        return best;
+    }
+    int restore(Engine& E, int idx, std::vector<int>& seq) {
+        HostSession& s = items[(size_t) idx];
+        s.lru = ++tick;
+        const auto a = Clock::now();
+        E.kv_fit((long long) s.pos, true);
+        CK(cudaStreamSynchronize(E.cp));
+        const uint8_t* src = s.gdp.data();
+        const size_t bS = sizeof(float) * kHeads * kVd * kKd;
+        const size_t bR = sizeof(float) * kRing * kRaw;
+        const size_t bQ = sizeof(float) * kRing * kQkvRow;
+        for (auto& l : E.L) {
+            if (!l.S) continue;
+            CK(cudaMemcpy(l.S, src, bS, cudaMemcpyHostToDevice)); src += bS;
+            CK(cudaMemcpy(l.raw, src, bR, cudaMemcpyHostToDevice)); src += bR;
+            CK(cudaMemcpy(l.qkv, src, bQ, cudaMemcpyHostToDevice)); src += bQ;
+        }
+        uint8_t* kv_dst = E.kv_elastic ? (E.pool + (size_t) E.slots * kRec - s.kv.size()) : (uint8_t*) E.kv;
+        CK(cudaMemcpy(kv_dst, s.kv.data(), s.kv.size(), cudaMemcpyHostToDevice));
+        E.pos = s.pos; E.spos = s.spos;
+        seq = s.ids;
+        fprintf(stderr, "session: restored %d tokens from RAM in %.1f ms (%zu cached, %.0f MiB)\n",
+                s.pos, ms_since(a), items.size(), total_bytes() / 1048576.0);
+        return s.pos;
+    }
+};
+
 int serve(Engine& E, int win) {
     constexpr int kEos = 2;
     Lines in;
@@ -125,6 +228,8 @@ int serve(Engine& E, int win) {
     const bool use_mtp = env_int("NC_MTP", 1) != 0;
     std::vector<int> seq;       // the conversation: E.pos of its tokens are in the engine
     Snap sn;
+    SessionCache scache;
+    scache.init();
     std::string line;
     while (in.next(line)) {
         if (line == "QUIT") break;
@@ -185,7 +290,18 @@ int serve(Engine& E, int win) {
         int keep = 0;
         if (starts_with(seq, E.pos)) keep = E.pos;
         else if (sn.ok && starts_with(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
-        else E.reset();
+        else {
+            const int hit = scache.find_best(ids);
+            if (hit >= 0) scache.items[(size_t) hit].lru = ++scache.tick;
+            scache.save(E, seq);
+            if (hit >= 0) {
+                const int hit2 = scache.find_best(ids);
+                if (hit2 >= 0) keep = scache.restore(E, hit2, seq);
+                else E.reset();
+            } else {
+                E.reset();
+            }
+        }
         E.kv_fit((long long) ids.size(), true);   // a new or shorter conversation gives the keys' spare slots back
         seq = ids;
         int nx = -1, d = -1;

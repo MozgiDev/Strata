@@ -45,7 +45,9 @@ class Engine:
         env.update({k: str(v) for k, v in (cfg.get("env") or {}).items()})
         for d in cfg.get("lib_dirs") or []:
             env["PATH"] = d + os.pathsep + env.get("PATH", "")
-        cmd = [cfg["exe"], "--pack", cfg["model"], "--serve", "--ctx", str(cfg.get("max_context", 32768))]
+        mc = cfg.get("max_context", 0)
+        mc_str = "0" if str(mc).lower() == "auto" else str(mc)
+        cmd = [cfg["exe"], "--pack", cfg["model"], "--serve", "--ctx", mc_str]
         cmd += [str(x) for x in cfg.get("engine_args") or []]
         self.log = open(cfg["log"], "ab") if cfg.get("log") else None
         log("starting the engine:", " ".join(cmd))
@@ -329,7 +331,7 @@ class Service:
         tel = self.telemetry.snapshot() if self.telemetry else {"now": {}, "history": {}, "static": {}}
         t = self.totals
         last = hist[-1] if hist else None
-        cache = {"enabled": False, "requests": t["requests"], "prompt_tokens": t["prompt_tokens"], "reused_tokens": t["reused"],
+        cache = {"enabled": True, "requests": t["requests"], "prompt_tokens": t["prompt_tokens"], "reused_tokens": t["reused"],
                  "requests_reused": sum(1 for r in hist if r.get("reused")),
                  "last_prompt": last["prompt_tokens"] if last else None, "last_reused": last.get("reused") if last else None}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],

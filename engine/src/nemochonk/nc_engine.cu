@@ -115,7 +115,7 @@ struct Engine {
     float* tap = nullptr; int tap_b = -1;   // NC_DBG_BLOCK
     void tapc(int k, const float* x, int ld, int w, int T) { if (tap) CK(cudaMemcpy2DAsync(tap + (size_t) k * kMaxT * 4096, 4096 * 4, x, (size_t) ld * 4, (size_t) w * 4, T, cudaMemcpyDeviceToDevice, st)); }   // NC_DUMP_BLOCKS: the mean of the streams after each block, [40][T][3072]
     Pack pk;
-    int ctx = 4096, slots = 0;
+    int ctx = 4096, isc_cap = 0, slots = 0;
     std::vector<Layer> L;                   // 40 blocks, then the MTP block
     int n_moe = 0, n_att = 0, n_gdp = 0;
     Mat head, mtp_in, draft_head; int draft_v = 262144;
@@ -133,7 +133,7 @@ struct Engine {
     int *grp_ord = nullptr, *grp_rk = nullptr;
     int maxT = 512;
     int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
-    float *xn = nullptr, *iqv = nullptr, *isc = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
+    float *xn = nullptr, *iqv = nullptr, *isc = nullptr, *isc_dyn = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
     Ctl *C, *hC;
     int16_t *slot_tab, *hslot;              // [29][512]
@@ -313,17 +313,16 @@ struct Engine {
         const size_t sz_mix = al256(T * kDim * 4);
         const size_t sz_att_gdp = al256(T * 1536 * 4), sz_rawlin = al256(T * kRaw * 4), sz_qlin = al256(T * kQkvRow * 4);
         const size_t sz_att_mqa = al256(T * 4096 * 4), sz_mq = al256(T * kMqaRows * 4), sz_xn = al256(T * kDim * 4),
-                     sz_iqv = al256(T * 512 * 4), sz_part = al256((size_t) kHeadRows * kAttBlocks * kAttPart * 4),
-                     sz_isc = al256((size_t) kHeadRows * ctx * 4);
+                     sz_iqv = al256(T * 512 * 4), sz_part = al256((size_t) kHeadRows * kAttBlocks * kAttPart * 4);
         const size_t sz_sh = al256(T * kDim * 4), sz_up2 = al256(T * kDim * 4), sz_h1 = al256(T * 12288 * 4),
                      sz_hq = al256(T * kTopK * kHid), sz_hd = al256(T * kTopK * (kHid / 32) * 4),
                      sz_att_exp = al256(T * kTopK * kHid * 4);
         const size_t sz_eh = al256(T * 2 * kDim * 4), sz_logits = al256((size_t) kHeadRows * 262144 * 4);
         const size_t ph_gdp = sz_mix + sz_att_gdp + sz_rawlin + sz_qlin;
-        const size_t ph_mqa = sz_mix + sz_att_mqa + (dbg_idx ? 0 : sz_mq + sz_iqv + sz_isc) + sz_xn + sz_part;
+        const size_t ph_mqa_base = sz_mix + sz_att_mqa + (dbg_idx ? 0 : sz_mq + sz_iqv) + sz_xn + sz_part;
         const size_t ph_moe = sz_sh + sz_up2 + sz_h1 + (exp_u8 ? sz_hq + sz_hd : sz_att_exp);
         const size_t ph_mtp = sz_mix + sz_eh;
-        const size_t arena = std::max({ph_gdp, ph_mqa, ph_moe, ph_mtp, sz_logits});
+        const size_t arena = std::max({ph_gdp, ph_mqa_base, ph_moe, ph_mtp, sz_logits});
         scratch = dev<uint8_t>(arena);
         if (w2_col) w2_tmp = dev<uint8_t>(kRec / 2, false);
         // Phase A (GDP): mix | att (GDP) | rawlin | qlin
@@ -331,12 +330,19 @@ struct Engine {
         att = (float*) (scratch + sz_mix);
         rawlin = (float*) (scratch + sz_mix + sz_att_gdp);
         qlin = (float*) (scratch + sz_mix + sz_att_gdp + sz_rawlin);
-        // Phase B (MQA): mix | att (MQA) | xn | part | [mq | iqv | isc]
+        // Phase B (MQA): mix | att (MQA) | xn | part | [mq | iqv | isc (uses remaining arena slack, grows on demand)]
         size_t o = sz_mix + sz_att_mqa;
         xn = (float*) (scratch + o); o += sz_xn;
         part = (float*) (scratch + o); o += sz_part;
-        if (dbg_idx) { mq = dev<float>(T * kMqaRows); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * ctx); }
-        else { mq = (float*) (scratch + o); o += sz_mq; iqv = (float*) (scratch + o); o += sz_iqv; isc = (float*) (scratch + o); }
+        if (dbg_idx) {
+            isc_cap = std::max(ctx > 0 ? ctx : 65536, 65536);
+            mq = dev<float>(T * kMqaRows); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * isc_cap);
+        } else {
+            mq = (float*) (scratch + o); o += sz_mq;
+            iqv = (float*) (scratch + o); o += sz_iqv;
+            isc = (float*) (scratch + o);
+            isc_cap = (int) ((arena - o) / ((size_t) kHeadRows * 4));
+        }
         // Phase C (MoE / Dense FFN): sh | up2 | h1 | (hq + hd  or  att_exp)
         sh = (float*) scratch;
         up2 = (float*) (scratch + sz_sh);
@@ -384,13 +390,21 @@ struct Engine {
         const long long kv_row = kv8 ? kKv8Row : 1280;
         kv_tok = (long long) n_att * kv_row;
         kv_elastic = env_int("NC_KV_ELASTIC", 1) != 0;
-        if (!kv_elastic) kv = (__half*) dev<uint8_t>((size_t) ctx * kv_tok);
+        if (!kv_elastic) {
+            if (ctx <= 0) ctx = 32768;
+            kv = (__half*) dev<uint8_t>((size_t) ctx * kv_tok);
+        }
         place();
         if (kv_elastic) {
             // position 0 at the top of the pool, the next ones below it
             const int keep = env_int("NC_KV_KEEP_SLOTS", 64);
             const long long most = (long long) std::max(0, slots - keep) * (long long) kRec / kv_tok;
-            if (ctx > most) { fprintf(stderr, "context %d is more than the expert pool can hold beside %d experts: %lld\n", ctx, keep, most); ctx = (int) most; }
+            if (ctx <= 0) {
+                ctx = (int) most;
+            } else if (ctx > most) {
+                fprintf(stderr, "context %d is more than the expert pool can hold beside %d experts: %lld\n", ctx, keep, most);
+                ctx = (int) most;
+            }
             kv = (__half*) (pool + (size_t) slots * kRec - kv_tok);
         }
         // c_kvs counts halves (16 bits) or bytes (NC_KV8)
@@ -404,6 +418,21 @@ struct Engine {
         }
         fprintf(stderr, "keys: %lld bytes per token (%d MQA layers, %s), %s, context %d\n", kv_tok, n_att, kv8 ? "8 bits" : "16 bits",
                 kv_elastic ? "taken from the expert pool as the conversation grows" : "allocated for the whole context", ctx);
+    }
+    /// Grows the indexer score scratch buffer on demand if a conversation passes the free arena capacity (~760k tokens).
+    void ensure_isc(int need) {
+        if (need <= isc_cap) return;
+        const int nc = std::min(ctx, std::max(need, isc_cap + 262144));
+        CK(cudaStreamSynchronize(st));
+        for (auto& kv_g : graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
+        graphs.clear();
+        for (auto& kv_g : seg_graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
+        seg_graphs.clear();
+        if (isc_dyn) { cudaFree(isc_dyn); isc_dyn = nullptr; }
+        isc_dyn = dev<float>((size_t) kHeadRows * nc, false);
+        isc = isc_dyn;
+        isc_cap = nc;
+        fprintf(stderr, "dynamic context: indexer buffer expanded to %d tokens (%.1f MiB)\n", isc_cap, (double) kHeadRows * isc_cap * 4.0 / 1048576.0);
     }
     /// The keys of positions [0, n) need ceil(n * kv_tok / kRec) slots at the top of the pool: grow (their experts
     /// leave the card) or, with trim, shrink (the slots come back empty and the cache fills them).
@@ -604,18 +633,18 @@ struct Engine {
                 if (lng) {
                     static const bool it16 = env_int("NC_IDX16", 1) != 0 || kv8;   // the old kernel reads 16-bit keys only
                     static const bool idxq = env_int("NC_IDXQ", 1) != 0;
-                    if (it16 && n > 4 && kv8 && idxq) k_iscore16q<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
-                    else if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0, n);
-                    else if (it16 && n == 1 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    else if (it16 && n == 2 && kv8 && idxq) k_iscore4q<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    else if (it16 && n <= 4 && kv8 && idxq) k_iscore4q<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    else if (it16 && n <= 4) k_iscore4<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    else k_iscore<<<n * kIdxBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, ctx, t0);
-                    k_topsel<<<n, 1024, 0, st>>>(isc, C, ctx, sel, t0);
+                    if (it16 && n > 4 && kv8 && idxq) k_iscore16q<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
+                    else if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
+                    else if (it16 && n == 1 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    else if (it16 && n == 2 && kv8 && idxq) k_iscore4q<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    else if (it16 && n <= 4 && kv8 && idxq) k_iscore4q<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    else if (it16 && n <= 4) k_iscore4<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    else k_iscore<<<n * kIdxBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                    k_topsel<<<n, 1024, 0, st>>>(isc, C, isc_cap, sel, t0);
                     static const int ts2 = env_int("NC_TOPSEL_X", 0);   // timing test: the selection again
-                    for (int x = 0; x < ts2; ++x) k_topsel<<<n, 1024, 0, st>>>(isc, C, ctx, sel, t0);
+                    for (int x = 0; x < ts2; ++x) k_topsel<<<n, 1024, 0, st>>>(isc, C, isc_cap, sel, t0);
                 }
                 P(7);
                 static const int asub = env_int("NC_ATT_SUB", 4);   // chunks of 32 keys per block (1: version 2)
@@ -1045,6 +1074,7 @@ struct Engine {
         head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok, T);
         if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
+        ensure_isc(pos + T);
         const bool kv_grew = kv_fit(pos + T);     // before the wait below: the slot table's changes go with the copies
         if (kv_grew && !(dyn_up && slots)) { CK(cudaEventRecord(ev_up, cp)); CK(cudaStreamWaitEvent(st, ev_up, 0)); }
         if (dyn_up && slots) {
