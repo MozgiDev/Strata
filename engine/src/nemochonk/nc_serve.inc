@@ -287,8 +287,10 @@ struct ActiveReq {
     uint8_t* kv_top = nullptr;      // top byte pointer of KV region in pool (grows downward)
     uint8_t* gdp_base = nullptr;    // nullptr for slot 0 (live l.S/raw/qkv), else in pool
     uint8_t* bottom = nullptr;      // lowest byte used by this slot in pool
-    int nx = -1, d = -1;
-    std::vector<std::pair<int, double>> qd;
+    int nx = -1, d = -1, d2 = -1;
+    std::vector<std::pair<int, double>> qd, qd2;
+    float d2_ema = 0.5f;
+    int d2_skip = 0;
     int produced = 0, prompt_len = 0, keep = 0, n_dr = 0, n_ac = 0;
     double prompt_ms = 0.0;
     Clock::time_point t_gen0;
@@ -521,7 +523,7 @@ int serve(Engine& E, int win) {
                     moved.kv_top = new_top;
                     moved.gdp_base = new_gdp;
                     moved.bottom = new_gdp;
-                    moved.d = -1; moved.qd.clear();
+                    moved.d = -1; moved.qd.clear(); moved.d2 = -1; moved.qd2.clear();
                     active.push_back(std::move(moved));
                     // Slot 0 is now free; clear E.pos/seq so prefill starts cleanly for the new request
                     E.pos = 0; E.spos = 0; seq.clear(); sn.ok = false;
@@ -644,38 +646,38 @@ int serve(Engine& E, int win) {
             admit_pending();
             while (!active.empty()) {
                 if (active.size() == 1) {
-                    // Exact fast B == 1 path with MTP (~100-110 tok/s)
+                    // Exact fast B == 1 path with adaptive MTP depth-1/2 (100-130 tok/s, 100% exact speculative sampling)
+                    static const int mtp_k = env_int("NC_MTP_K", 2);
                     ActiveReq& a = active[0];
-                    if (a.pos + 3 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
+                    if (a.pos + 4 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
                     E.pos = a.pos; E.spos = a.spos;
                     E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
-                    const int T = use_mtp && a.d >= 0 ? 2 : 1, tk[2] = {a.nx, a.d};
+                    const int T = use_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? 3 : 2) : 1;
+                    const int tk[3] = {a.nx, a.d, a.d2};
                     E.step(tk, T);
-                    int s0; bool acc;
-                    if (T == 2 && spec && a.sp.temp > 0.f && !a.qd.empty()) {
-                        auto p = dist_of(E.HC, 0, a.sp);
-                        if (p.empty()) p.push_back({E.best_of(0), 1.0});
-                        double pd = 0, qv = 0;
-                        for (auto& x : p) if (x.first == a.d) pd = x.second;
-                        for (auto& x : a.qd) if (x.first == a.d) qv = x.second;
-                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(a.rng);
-                        acc = qv > 0 && u * qv < pd;
-                        if (acc) s0 = a.d;
-                        else {
+                    auto verify_one = [&](int row, int dr, const std::vector<std::pair<int, double>>& qv_dist, int& out_s, bool& out_acc) {
+                        if (spec && a.sp.temp > 0.f && !qv_dist.empty()) {
+                            auto p = dist_of(E.HC, row, a.sp);
+                            if (p.empty()) p.push_back({E.best_of(row), 1.0});
+                            double pd = 0, qv = 0;
+                            for (auto& x : p) if (x.first == dr) pd = x.second;
+                            for (auto& x : qv_dist) if (x.first == dr) qv = x.second;
+                            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(a.rng);
+                            out_acc = qv > 0 && u * qv < pd;
+                            if (out_acc) { out_s = dr; return; }
                             double tot = 0;
                             for (auto& x : p) {
                                 double qx = 0;
-                                for (auto& y : a.qd) if (y.first == x.first) { qx = y.second; break; }
+                                for (auto& y : qv_dist) if (y.first == x.first) { qx = y.second; break; }
                                 x.second = std::max(0.0, x.second - qx); tot += x.second;
                             }
-                            if (tot <= 0) s0 = draw(dist_of(E.HC, 0, a.sp).empty() ? p : dist_of(E.HC, 0, a.sp), a.rng);
-                            else { for (auto& x : p) x.second /= tot; s0 = draw(p, a.rng); }
+                            if (tot <= 0) out_s = draw(dist_of(E.HC, row, a.sp).empty() ? p : dist_of(E.HC, row, a.sp), a.rng);
+                            else { for (auto& x : p) x.second /= tot; out_s = draw(p, a.rng); }
+                        } else {
+                            out_s = pick(E, row, a.sp, a.rng);
+                            out_acc = out_s == dr;
                         }
-                    } else {
-                        s0 = pick(E, 0, a.sp, a.rng);
-                        acc = T == 2 && s0 == a.d;
-                    }
-                    if (T == 2) { ++a.n_dr; a.n_ac += acc; }
+                    };
                     auto emit_b1 = [&](int tk_out) -> bool {
                         if (tk_out == kEos) { a.fin = "stop"; return false; }
                         printf("BT %d %d\n", a.rid, tk_out); fflush(stdout);
@@ -684,23 +686,55 @@ int serve(Engine& E, int win) {
                         if (in.take_bstop(a.rid)) { a.fin = "stop"; return false; }
                         return true;
                     };
-                    auto draft_b1 = [&](int t) -> int {
-                        a.qd.clear();
+                    auto draft_into = [&](int t, std::vector<std::pair<int, double>>& qout) -> int {
+                        qout.clear();
                         if (!spec || a.sp.temp <= 0.f) return E.best_of(t);
-                        a.qd = dist_of(E.HCd, t - E.head_off, a.sp);
-                        if (a.qd.empty()) { const int b = E.best_of(t); a.qd.push_back({b, 1.0}); return b; }
-                        return draw(a.qd, a.rng);
+                        qout = dist_of(E.HCd, t - E.head_off, a.sp);
+                        if (qout.empty()) { const int b = E.best_of(t); qout.push_back({b, 1.0}); return b; }
+                        return draw(qout, a.rng);
                     };
+                    auto maybe_chain_d2 = [&](int from_row) {
+                        a.d2 = -1; a.qd2.clear();
+                        if (!use_mtp || mtp_k < 2 || a.d < 0 || a.pos + 4 >= E.ctx || a.produced + 3 >= a.max_new) return;
+                        if (a.d2_ema < 0.28f && ++a.d2_skip < 24) return;
+                        a.d2_skip = 0;
+                        E.mtp_chain(from_row, a.d);
+                        a.d2 = draft_into(0, a.qd2);
+                    };
+                    int s0 = 0; bool acc0 = false;
+                    if (T >= 2) { verify_one(0, a.d, a.qd, s0, acc0); ++a.n_dr; a.n_ac += acc0; }
+                    else s0 = pick(E, 0, a.sp, a.rng);
                     bool alive = true;
-                    if (T == 2 && acc) {
+                    if (T == 3 && acc0) {
+                        int s1 = 0; bool acc1 = false;
+                        verify_one(1, a.d2, a.qd2, s1, acc1);
+                        ++a.n_dr; a.n_ac += acc1;
+                        a.d2_ema = 0.85f * a.d2_ema + 0.15f * (acc1 ? 1.f : 0.f);
+                        const int dd0 = a.d, dd1 = a.d2;
+                        if (acc1) {
+                            const int s2 = pick(E, 2, a.sp, a.rng), nt[3] = {dd0, dd1, s2};
+                            E.mtp_step(nt, 3);
+                            E.pos += 3; a.pos = E.pos; a.spos = E.spos; a.nx = s2; a.d = draft_into(2, a.qd);
+                            alive = emit_b1(dd0) && emit_b1(dd1) && emit_b1(s2);
+                            if (alive) maybe_chain_d2(2);
+                        } else {
+                            const int nt[2] = {dd0, s1};
+                            E.mtp_step(nt, 2);
+                            E.pos += 2; a.pos = E.pos; a.spos = E.spos; a.nx = s1; a.d = draft_into(1, a.qd);
+                            alive = emit_b1(dd0) && emit_b1(s1);
+                            if (alive) maybe_chain_d2(1);
+                        }
+                    } else if (T >= 2 && acc0) {
                         const int s1 = pick(E, 1, a.sp, a.rng), dd = a.d, nt[2] = {a.d, s1};
                         E.mtp_step(nt, 2);
-                        E.pos += 2; a.pos = E.pos; a.spos = E.spos; a.nx = s1; a.d = draft_b1(1);
+                        E.pos += 2; a.pos = E.pos; a.spos = E.spos; a.nx = s1; a.d = draft_into(1, a.qd);
                         alive = emit_b1(dd) && emit_b1(s1);
+                        if (alive) maybe_chain_d2(1);
                     } else {
-                        if (use_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); a.d = draft_b1(0); }
+                        if (use_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); a.d = draft_into(0, a.qd); }
                         E.pos += 1; a.pos = E.pos; a.spos = E.spos; a.nx = s0;
                         alive = emit_b1(s0);
+                        if (alive) maybe_chain_d2(0);
                     }
                     if (!alive) finish_slot(0);
                     admit_pending();

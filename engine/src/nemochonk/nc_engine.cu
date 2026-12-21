@@ -160,7 +160,7 @@ struct Engine {
     HostPred* HP = nullptr; float* rt2 = nullptr; int pred = 0, pf_n = 0; double t_pf = 0; std::vector<int> moe_block;   // NC_PRED
     int64_t pr_miss = 0, pr_hit10 = 0, pr_hit16 = 0, pr_out = 0, pr_n = 0;
     float *hemb, *hlogits; unsigned long long* hbest;
-    bool head2 = false; float head2_margin = 1.5f; int8_t* hhead = nullptr; float* hhead_s = nullptr; float* hhid = nullptr; int hbest2[kHeadRows] = {};
+    bool head2 = false; float head2_margin = 2.5f; int8_t* hhead = nullptr; float* hhead_s = nullptr; float* hhid = nullptr; int hbest2[kHeadRows] = {};
     uint8_t* experts = nullptr; bool pinned = false; size_t reg_end = 0;   // experts below reg_end are page-locked
     uint8_t* stage = nullptr; int n_stage = 0;
     float lay_ema[32] = {}, lay_win[32] = {}, lay_cwait[32] = {}; unsigned long long lay_troute[32] = {};                 // host time per MoE layer and step (us), averaged: NC_XL takes slots from the layers with time to spare
@@ -294,7 +294,7 @@ struct Engine {
                 }
             });
             for (auto& t : th) t.join();
-            head2_margin = (float) env_int("NC_HEAD2_MARGIN", 150) / 100.f;
+            head2_margin = (float) env_int("NC_HEAD2_MARGIN", 250) / 100.f;
             fprintf(stderr, "head: %d bits on the card, exact logits of the candidates (margin %.2f) from an int8 copy on the host\n", head.B, head2_margin);
         }
         // the MTP draft's own head: the first NC_DRAFT_VOCAB tokens (tekken numbers them by rank), NC_B_DRAFT bits
@@ -697,7 +697,7 @@ struct Engine {
         gv(m, 0, xs, kDim, rt2, 1280, T);
         k_pred<<<1, 128, 0, st>>>(rt2, L[(size_t) moe_block[(size_t) l.mi + 1]].bias, HP + l.mi + 1, C, T);
     }
-    void moe_end(Layer& l, int T) {
+    void moe_end(Layer& l, int T, bool run_up = true) {
         P(12);
         gv(l.w1, kActReluSq, xf, kDim, h1, 12288, T); gv(l.w2, 0, h1, 12288, sh, kDim, T);
         if (slots || zc_n) {
@@ -760,7 +760,7 @@ struct Engine {
         } else {
             k_moe_fin<<<T, 192, 0, st>>>(acc, HI + l.mi, C, l.lnorm, z);
             P(16);
-            gv(l.up, 0, z, kLat, up2, kDim, T);
+            if (run_up) gv(l.up, 0, z, kLat, up2, kDim, T);
         }
     }
     void enqueue_trunk(int T) {
@@ -1236,10 +1236,13 @@ struct Engine {
             float* o1 = b == 39 ? hid : xa;
             k_wrT<768><<<B, 768, 0, st>>>(R, mix, nullptr, kDim, l.wr_mix, l.ffn ? xf : o1, xs);
             if (l.ffn == 'E') {
-                moe_end(l, B);
-                k_wrT<768><<<B, 768, 0, st>>>(R, sh, up2, kDim, l.wr_ffn, o1, xs);
+                // Launch up through k_moe_fin, kick stream, serve CPU experts (unblocking k_moe_fin) BEFORE
+                // launching gv(l.up) + k_wrT so WDDM can never block a kernel launch behind an unserved k_moe_fin!
+                moe_end(l, B, false);
                 cudaStreamQuery(st);
                 serve_moe(l.mi, B);
+                gv(l.up, 0, z, kLat, up2, kDim, B);
+                k_wrT<768><<<B, 768, 0, st>>>(R, sh, up2, kDim, l.wr_ffn, o1, xs);
             } else if (l.ffn == '-') {
                 gv(l.w1, kActReluSq, xf, kDim, h1, 12288, B);
                 gv(l.w2, 0, h1, 12288, sh, kDim, B);
@@ -1280,6 +1283,11 @@ struct Engine {
         serve_moe(n_moe - 1, T);
         finish();
         t_mtp += ms_since(m0);
+    }
+    /// Chains a 2nd speculative MTP draft from row `from_row` of the previous mtp_step's output `hid` + `draft_tok`.
+    void mtp_chain(int from_row, int draft_tok) {
+        if (from_row > 0) CK(cudaMemcpyAsync(hid, hid + (size_t) from_row * kDim, sizeof(float) * kDim, cudaMemcpyDeviceToDevice, st));
+        mtp_step(&draft_tok, 1);
     }
     bool draft_last = false;   // the last head was the MTP draft head (its best stays the card's)
     int best_of(int t) const { return head2 && !draft_last ? hbest2[t - head_off] : (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
