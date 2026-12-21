@@ -297,6 +297,20 @@ struct ActiveReq {
     const char* fin = "length";
 };
 
+/// FNV-1a 30-bit synthetic tag in [0x40000000, 0x7FFFFFFF] for an [IMG] embedding row so prefix/session caching
+/// reuses identical images across turns without ever confusing two different images at the same token position.
+int img_row_tag(const float* row) {
+    uint32_t h = 2166136261u;
+    const uint8_t* p = (const uint8_t*) row;
+    for (size_t i = 0; i < (size_t) kDim * 4; i += 4) {
+        h ^= p[i]; h *= 16777619u;
+        h ^= p[i + 1]; h *= 16777619u;
+        h ^= p[i + 2]; h *= 16777619u;
+        h ^= p[i + 3]; h *= 16777619u;
+    }
+    return (int) (0x40000000u | (h & 0x3fffffffu));
+}
+
 bool parse_gen_args(std::istringstream& ss, int& max_new, Sampling& sp, std::vector<int>& ids, std::string& emb_path) {
     std::string w;
     if (!(ss >> max_new)) return false;
@@ -541,6 +555,7 @@ int serve(Engine& E, int win) {
                     return n > 0 && (int) a.size() >= n && (int) ids.size() > n && std::equal(a.begin(), a.begin() + n, ids.begin());
                 };
                 std::vector<float> img_rows; std::vector<int> img_at;
+                std::vector<int> key_ids = ids;
                 if (!emb_path.empty()) {
                     FILE* f = fopen(emb_path.c_str(), "rb");
                     if (f) {
@@ -552,20 +567,27 @@ int serve(Engine& E, int win) {
                     const int n_img = (int) (img_rows.size() / kDim);
                     img_at.assign(ids.size(), -1);
                     int ri = 0;
-                    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 10 && ri < n_img) img_at[i] = ri++;
+                    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 10 && ri < n_img) {
+                        img_at[i] = ri;
+                        key_ids[i] = img_row_tag(img_rows.data() + (size_t) ri * kDim);
+                        ++ri;
+                    }
                     E.img_at = img_at.data(); E.img_at_n = (int64_t) img_at.size(); E.img_emb = img_rows.data();
                     fprintf(stderr, "images: %d [IMG] rows from %s\n", ri, emb_path.c_str());
                 }
+                auto starts_with_k = [&](const std::vector<int>& a, int n) {
+                    return n > 0 && (int) a.size() >= n && (int) key_ids.size() > n && std::equal(a.begin(), a.begin() + n, key_ids.begin());
+                };
                 const bool solo = active.empty();
                 int keep = 0;
-                if (solo && starts_with(seq, E.pos)) keep = E.pos;
-                else if (solo && sn.ok && starts_with(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
+                if (solo && starts_with_k(seq, E.pos)) keep = E.pos;
+                else if (solo && sn.ok && starts_with_k(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
                 else {
-                    const int hit = scache.find_best(ids);
+                    const int hit = scache.find_best(key_ids);
                     if (hit >= 0) scache.items[(size_t) hit].lru = ++scache.tick;
                     if (solo) scache.save(E, seq);
                     if (hit >= 0) {
-                        const int hit2 = scache.find_best(ids);
+                        const int hit2 = scache.find_best(key_ids);
                         if (hit2 >= 0) keep = scache.restore(E, hit2, seq, solo);
                         else E.reset();
                     } else {
@@ -573,7 +595,7 @@ int serve(Engine& E, int win) {
                     }
                 }
                 if (solo) E.kv_fit((long long) ids.size(), true);
-                seq = ids;
+                seq = key_ids;
                 auto draft_for = [&](ActiveReq& rq, int t) -> int {
                     rq.qd.clear();
                     if (!spec || rq.sp.temp <= 0.f) return E.best_of(t);
@@ -605,8 +627,8 @@ int serve(Engine& E, int win) {
                 r.prompt_ms = ms_since(t0);
                 r.keep = keep;
                 r.pos = E.pos; r.spos = E.spos;
-                r.ids = ids;
-                if (solo) snap_take(E, sn, ids);
+                r.ids = key_ids;
+                if (solo) snap_take(E, sn, key_ids);
                 r.t_gen0 = Clock::now();
                 // Place into active[0]
                 if (solo) active.push_back(std::move(r));
