@@ -956,8 +956,9 @@ struct Engine {
         }
         if (dyn_up && slots) {
             adapt(mi, T);
-            // NC_UP_EARLY=k: flush completed layers (< mi) every k layers so H2D copies overlap with trunk compute
-            static const int early = env_int("NC_UP_EARLY", 14);
+            // NC_UP_EARLY=k (default 0): disabled by default because queueing CUDA calls on `cp` while `k_moe_fin`
+            // is in flight on `st` can trigger a WDDM shared-queue AB-BA deadlock under sustained load.
+            static const int early = env_int("NC_UP_EARLY", 0);
             if (early > 0 && T <= 4 && mi > 0 && mi < n_moe - 2 && (mi + 1) % early == 0)
                 flush((dyn_up * early + n_moe - 2) / (n_moe - 1), mi - 1);
         }
@@ -1124,7 +1125,7 @@ struct Engine {
         }
         if (dyn_up && slots) {
             const auto f0 = Clock::now();
-            static const int early = env_int("NC_UP_EARLY", 14);
+            static const int early = env_int("NC_UP_EARLY", 0);
             // a long window: NC_UP_LONG copies per 16 rows (the cache follows a long prompt's topic as often as before)
             static const int up_long = env_int("NC_UP_LONG", 24);
             const int budget = T > kHeadRows ? up_long * ((T + 15) / 16) : dyn_up;
@@ -1249,7 +1250,7 @@ struct Engine {
         cudaStreamQuery(st);
         if (dyn_up && slots) {
             const auto f0 = Clock::now();
-            static const int early = env_int("NC_UP_EARLY", 14);
+            static const int early = env_int("NC_UP_EARLY", 0);
             flush(early > 0 ? std::max(0, dyn_up - (int) (n_up - up_at_step)) : dyn_up);
             staged_step = 0;
             std::fill(used_now.begin(), used_now.end(), (uint8_t) 0);
