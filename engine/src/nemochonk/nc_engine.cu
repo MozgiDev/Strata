@@ -829,6 +829,7 @@ struct Engine {
         if (!nh_now) enqueue_head(hid, T, true);
     }
     std::map<int, cudaGraphExec_t> seg_graphs;
+    static bool graph_cache_ok(int T) { return T <= 8 || ((T & (T - 1)) == 0 && T >= 16); }
     void enq_seg(int key, int s, int T) {
         const int k = key % 10000;
         nh_now = key >= 10000; lng = k >= 1000;
@@ -836,18 +837,22 @@ struct Engine {
         lng = false; nh_now = false;
     }
     void prepare_segs(int key, int T) {
-        if (!env_int("NC_GRAPH", 1)) return;
+        if (!env_int("NC_GRAPH", 1) || !graph_cache_ok(T)) return;
         for (int s = 0; s <= 40; ++s) {
             auto& g = seg_graphs[key * 64 + s];
             if (g) continue;
             cudaGraph_t gr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed)); enq_seg(key, s, T); CK(cudaStreamEndCapture(st, &gr));
-            CK(cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0)); CK(cudaGraphDestroy(gr));
+            const cudaError_t err = cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0);
+            CK(cudaGraphDestroy(gr));
+            if (err != cudaSuccess) { g = nullptr; cudaGetLastError(); break; }
         }
     }
     void launch_seg(int key, int s, int T) {
-        if (!env_int("NC_GRAPH", 1)) { enq_seg(key, s, T); cudaStreamQuery(st); return; }
-        CK(cudaGraphLaunch(seg_graphs.at(key * 64 + s), st)); cudaStreamQuery(st);
+        if (!env_int("NC_GRAPH", 1) || !graph_cache_ok(T)) { enq_seg(key, s, T); cudaStreamQuery(st); return; }
+        const auto it = seg_graphs.find(key * 64 + s);
+        if (it == seg_graphs.end() || !it->second) { enq_seg(key, s, T); cudaStreamQuery(st); return; }
+        CK(cudaGraphLaunch(it->second, st)); cudaStreamQuery(st);
     }
     void launch(int key, int T) {
         static const bool use = env_int("NC_GRAPH", 1) != 0;
@@ -858,12 +863,14 @@ struct Engine {
             if (k % 1000 >= 100) enqueue_mtp(T); else enqueue_trunk(T);
             lng = false; nh_now = false;
         };
-        if (!use) { enq(); cudaStreamQuery(st); return; }
+        if (!use || !graph_cache_ok(T)) { enq(); cudaStreamQuery(st); return; }
         auto& g = graphs[key];
         if (!g) {
             cudaGraph_t gr;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed)); enq(); CK(cudaStreamEndCapture(st, &gr));
-            CK(cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0)); CK(cudaGraphDestroy(gr));
+            const cudaError_t err = cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0);
+            CK(cudaGraphDestroy(gr));
+            if (err != cudaSuccess) { g = nullptr; cudaGetLastError(); enq(); cudaStreamQuery(st); return; }
         }
         CK(cudaGraphLaunch(g, st)); cudaStreamQuery(st);
     }

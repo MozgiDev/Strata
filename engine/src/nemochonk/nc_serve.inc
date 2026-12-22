@@ -376,6 +376,7 @@ struct ActiveReq {
     int d2_skip = 0, d3_skip = 0;
     SuffixDrafter look;
     bool look_init = false;
+    bool mtp_valid = true;
     int produced = 0, prompt_len = 0, keep = 0, n_dr = 0, n_ac = 0;
     double prompt_ms = 0.0;
     Clock::time_point t_gen0;
@@ -711,6 +712,7 @@ int serve(Engine& E, int win) {
                 E.img_at = nullptr; E.img_at_n = 0; E.img_emb = nullptr;
                 r.prompt_ms = ms_since(t0);
                 r.keep = keep;
+                r.mtp_valid = solo;
                 r.pos = E.pos; r.spos = E.spos;
                 r.ids = key_ids;
                 if (solo) snap_take(E, sn, key_ids);
@@ -758,6 +760,7 @@ int serve(Engine& E, int win) {
                     static const bool use_look = env_int("NC_LOOK", 1) != 0;
                     static const int look_max = std::max(2, std::min(7, env_int("NC_LOOK_MAX", 7)));
                     ActiveReq& a = active[0];
+                    const bool can_mtp = use_mtp && a.mtp_valid;
                     if (a.pos + 9 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
                     E.pos = a.pos; E.spos = a.spos;
                     E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
@@ -802,7 +805,7 @@ int serve(Engine& E, int win) {
                     };
                     auto maybe_chain_drafts = [&](int from_row) {
                         a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
-                        if (!use_mtp || mtp_k < 2 || a.d < 0 || a.pos + 5 >= E.ctx || a.produced + 3 >= a.max_new) return;
+                        if (!can_mtp || mtp_k < 2 || a.d < 0 || a.pos + 5 >= E.ctx || a.produced + 3 >= a.max_new) return;
                         if (a.d2_ema < 0.28f && ++a.d2_skip < 24) return;
                         a.d2_skip = 0;
                         E.mtp_chain(from_row, a.d);
@@ -856,7 +859,7 @@ int serve(Engine& E, int win) {
                             int tmp_l[8];
                             next_lk = a.look.propose(a.ids, std::min(look_max, a.max_new - a.produced - 1), tmp_l);
                         }
-                        if (use_mtp) {
+                        if (can_mtp) {
                             if (next_lk >= 2 || !alive) {
                                 E.mtp_skip(n_out);
                                 a.d = -1; a.qd.clear(); a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
@@ -866,13 +869,13 @@ int serve(Engine& E, int win) {
                             }
                         }
                         E.pos += n_out; a.pos = E.pos; a.spos = E.spos; a.nx = out_toks[n_out - 1];
-                        if (alive && use_mtp && next_lk < 2) maybe_chain_drafts(n_out - 1);
+                        if (alive && can_mtp && next_lk < 2) maybe_chain_drafts(n_out - 1);
                         if (!alive) finish_slot(0);
                         admit_pending();
                         continue;
                     }
 
-                    const int T = use_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? (mtp_k >= 3 && a.d3 >= 0 ? 4 : 3) : 2) : 1;
+                    const int T = can_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? (mtp_k >= 3 && a.d3 >= 0 ? 4 : 3) : 2) : 1;
                     const int tk[4] = {a.nx, a.d, a.d2, a.d3};
                     E.step(tk, T);
                     int s0 = 0; bool acc0 = false;
@@ -923,7 +926,7 @@ int serve(Engine& E, int win) {
                         alive = emit_b1(dd) && emit_b1(s1);
                         if (alive) maybe_chain_drafts(1);
                     } else {
-                        if (use_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); a.d = draft_into(0, a.qd); }
+                        if (can_mtp) { const int nt[1] = {s0}; E.mtp_step(nt, 1); a.d = draft_into(0, a.qd); }
                         E.pos += 1; a.pos = E.pos; a.spos = E.spos; a.nx = s0;
                         alive = emit_b1(s0);
                         if (alive) maybe_chain_drafts(0);
@@ -949,6 +952,7 @@ int serve(Engine& E, int win) {
                     float min_lthr = 0.f;
                     for (int i = 0; i < B; ++i) {
                         auto& a = active[(size_t) i];
+                        a.mtp_valid = false; a.d = -1; a.qd.clear(); a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
                         tok[i] = a.nx;
                         bs[i].pos = a.pos;
                         bs[i].spos = a.spos;
