@@ -299,6 +299,81 @@ inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, 
         default: k_gemv2q<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
     }
 }
+/// Version 3q: chunked int8-x dp4a GEMV for x too large for 48 KB shared memory (e.g. shared/dense w2 at T=4/8/16,
+/// or 4096-col layers at T=16). Stages 24 KB chunks (4 blocks/SM on sm_61) with dp4a instead of falling back to FP32 k_gemv3.
+template <int B, int T, int ACT, int KS>
+__global__ void __launch_bounds__(kGvThreads) k_gemv3q(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
+    extern __shared__ int smem[];
+    x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
+    constexpr int kRawCW = 24576 / (T * 72);
+    constexpr int CW = (kRawCW & ~7) ? (kRawCW & ~7) : (kRawCW > 0 ? kRawCW : 1);
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS;
+    const bool ok = g * 32 < rows;
+    float a[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) a[t] = 0.f;
+    for (int c0 = 0; c0 < nsb; c0 += CW) {
+        const int cn = min(CW, nsb - c0), ldq = cn * 16, nb = cn * 2;
+        int* xq = smem;
+        float* xd = (float*) (xq + T * ldq);
+        __syncthreads();
+        for (int w = tid; w < T * ldq; w += kGvThreads) {
+            const int t = w / ldq, c = w - t * ldq;
+            const float4 v = *(const float4*) (x + (size_t) t * ldx + c0 * 64 + c * 4);
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const int qa = __float2int_rn(v.x * inv), qb = __float2int_rn(v.y * inv), qd = __float2int_rn(v.z * inv), qe = __float2int_rn(v.w * inv);
+            xq[w] = (qa & 0xff) | ((qb & 0xff) << 8) | ((qd & 0xff) << 16) | ((qe & 0xff) << 24);
+            if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
+        }
+        __syncthreads();
+        const int s0 = cn * k / KS, s1 = cn * (k + 1) / KS;
+        if (ok && s1 > s0) {
+            float b[T];
+            gemv_rows_q<B, T>(W + ((size_t) g * nsb + c0 + s0) * sb_words(B) * 32 + lane, xq, ldq, xd, nb, s0, s1 - s0, b);
+#pragma unroll
+            for (int t = 0; t < T; ++t) a[t] += b[t];
+        }
+    }
+    if (KS > 1) {
+        float* red = (float*) smem;
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) red[(wp * T + t) * 32 + lane] = a[t];
+        __syncthreads();
+        if (k != 0) return;
+#pragma unroll
+        for (int j = 1; j < KS; ++j)
+#pragma unroll
+            for (int t = 0; t < T; ++t) a[t] += red[((wp + j) * T + t) * 32 + lane];
+    }
+    const int row = g * 32 + lane;
+    if (ok && row < rows)
+#pragma unroll
+        for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
+}
+template <int B, int T, int ACT>
+inline void gemv3q_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
+    const int groups = (rows + 31) / 32;
+    static const int target_warps = getenv("NC_GVQ_WARPS") ? atoi(getenv("NC_GVQ_WARPS")) : 768;
+    int ks = 1;
+    while (ks < 8 && groups * ks < target_warps) ks *= 2;
+    const int blocks = (groups + 8 / ks - 1) / (8 / ks);
+    constexpr int kRawCW = 24576 / (T * 72);
+    constexpr int CW = (kRawCW & ~7) ? (kRawCW & ~7) : (kRawCW > 0 ? kRawCW : 1);
+    const size_t xbytes = (size_t) T * CW * 72;
+    const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max(xbytes, ks > 1 ? red : (size_t) 0);
+    switch (ks) {
+        case 1: k_gemv3q<B, T, ACT, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 2: k_gemv3q<B, T, ACT, 2><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 4: k_gemv3q<B, T, ACT, 4><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        default: k_gemv3q<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+    }
+}
 /// Version 3, for x too large for shared memory (T * cols > 12288 floats, e.g. shared/dense FFN w2 at T >= 2): x is staged
 /// in 24 KB chunks (6144 floats -> 4 blocks/SM on sm_61 instead of 2 at 48 KB).
 template <int B, int T, int ACT, int KS>
@@ -941,12 +1016,14 @@ inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, in
         //   3 (default): B == 8 for T >= 2 (8-bit trunk dp4a: 4x smaller smem + 4x fewer ALU ops, preserves 4-bit head FP32)
         //                plus T >= 4 & cols <= 4096 for B < 8.
         static const int gvq = getenv("NC_GVQ") ? atoi(getenv("NC_GVQ")) : 3;
+        static const bool gvq3 = getenv("NC_GVQ3") ? atoi(getenv("NC_GVQ3")) != 0 : true;
         if constexpr (B <= 8) {
             const bool want = gvq == 2
                 || (gvq == 1 && T >= 4 && cols <= 4096)
                 || (gvq == 3 && ((B == 8 && T >= 2 && cols <= 12288) || (T >= 4 && cols <= 4096)));
             const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
             if (want && xbytes <= 49152) { gemv2q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
+            if (want && gvq3) { gemv3q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
         }
         static const bool v3 = !getenv("NC_GV3_OFF");
         // NC_GV_SHMAX (floats): above it x stays in global memory (staging 32 KB per block left 3 blocks per SM)
@@ -977,7 +1054,8 @@ inline void gemv(int B, int act, const uint32_t* W, const float* x, int ldx, flo
     // windows past 16 rows (long prompts): one launch, chunks of 16 rows on the grid's y (the weights read once per chunk;
     // the last chunk's extra rows use the buffers' spare rows)
     static const bool gemm = !getenv("NC_GEMM_OFF");
-    if (T > 16 && gemm) {   // long windows: single 2D-grid tiled GEMM launch over all T rows (128 rows per blockIdx.y)
+    static const int gemm_min = getenv("NC_GEMM16") && atoi(getenv("NC_GEMM16")) != 0 ? 16 : 17;
+    if (T >= gemm_min && gemm) {   // long windows: single 2D-grid tiled GEMM launch over all T rows (128 rows per blockIdx.y)
 #define NC_GCASE(b) case b: act ? gemm_launch<b, 1>(W, x, ldx, y, ldy, rows, cols, T, st) : gemm_launch<b, 0>(W, x, ldx, y, ldy, rows, cols, T, st); break;
         switch (B) { NC_GCASE(4) NC_GCASE(5) NC_GCASE(6) NC_GCASE(8) default: NC_GCASE(16) }
 #undef NC_GCASE

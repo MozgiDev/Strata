@@ -42,6 +42,9 @@ public:
     void prefetch(const uint8_t* const* recs, int n, const volatile uint32_t* stop, uint32_t stop_val);
     /// keeps the workers spinning (decode) or lets them sleep (idle)
     void awake(bool on);
+    /// Parallel AVX-512 exact int8 head candidate scoring across all physical cores (rows x kcand).
+    void exact_head(const float* hhid, const int8_t* hhead, const float* hhead_s, int rows, int dim, int kcand,
+                    const int* cnt, const int* ids, float* lgs, int* best);
     int threads() const;
 private:
     struct Impl;

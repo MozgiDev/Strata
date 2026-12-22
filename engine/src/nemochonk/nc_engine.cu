@@ -1329,31 +1329,14 @@ struct Engine {
     int best_of(int t) const { return head2 && !draft_last ? hbest2[t - head_off] : (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
     /// NC_HEAD2: the candidates' exact logits (int8 rows x the head's input), into HC; the exact best per row
     void exact_head(int rows) {
-        for (int r = 0; r < rows; ++r) {
-            const int n = std::min(HC->n[r], kCand);
-            const float* hv = hhid + (size_t) r * kDim;
-            float bv = -INFINITY; int bi = 0;
-            for (int i = 0; i < n; ++i) {
-                const int id = HC->id[r][i];
-                const int8_t* w = hhead + (size_t) id * kDim;
-                const float* gs = hhead_s + (size_t) id * (kDim / 32);
-                __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-                for (int d = 0; d < kDim; d += 32) {
-                    const __m512 sc = _mm512_set1_ps(gs[d / 32]);
-                    const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (w + d))));
-                    const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (w + d + 16))));
-                    const __m512 p0 = _mm512_mul_ps(w0, _mm512_loadu_ps(hv + d));
-                    const __m512 p1 = _mm512_mul_ps(w1, _mm512_loadu_ps(hv + d + 16));
-                    acc0 = _mm512_fmadd_ps(p0, sc, acc0);
-                    acc1 = _mm512_fmadd_ps(p1, sc, acc1);
-                }
-                const float v = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
-                HC->lg[r][i] = v;
-                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
-            }
-            hbest2[r] = bi;
-            static const bool chk = env_int("NC_HEAD2_CHECK", 0) != 0;   // test: the best over the whole vocabulary
-            if (chk) {
+        cpu->exact_head(hhid, hhead, hhead_s, rows, kDim, kCand, HC->n, &HC->id[0][0], &HC->lg[0][0], hbest2);
+        static const bool chk = env_int("NC_HEAD2_CHECK", 0) != 0;   // test: the best over the whole vocabulary
+        if (chk) {
+            for (int r = 0; r < rows; ++r) {
+                const int n = std::min(HC->n[r], kCand), bi = hbest2[r];
+                const float* hv = hhid + (size_t) r * kDim;
+                float bv = -INFINITY;
+                for (int i = 0; i < n; ++i) if (HC->id[r][i] == bi) { bv = HC->lg[r][i]; break; }
                 float fb = -INFINITY; int fi = 0;
                 for (int id = 0; id < head.r; ++id) {
                     const int8_t* w = hhead + (size_t) id * kDim; const float* gs = hhead_s + (size_t) id * (kDim / 32);

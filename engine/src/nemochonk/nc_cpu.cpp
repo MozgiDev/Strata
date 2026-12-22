@@ -498,10 +498,17 @@ struct CpuPool::Impl {
     int n = 0, T = 0, total = 0;
     static constexpr int kPfBytes = 65536, kPfChunks = (int) (kRec / kPfBytes);
     static_assert(kRec % kPfBytes == 0);
-    int mode = 0;                                  // 0 = experts, 1 = prefetch, 2 = parallel reduce, 3 = parallel quant
+    int mode = 0;                                  // 0 = experts, 1 = prefetch, 2 = parallel reduce, 3 = parallel quant, 4 = exact_head
     uint32_t moe_ep = 0;
     const float* x_in = nullptr;
     float* out_dst = nullptr;
+    // mode == 4 (parallel exact_head)
+    const float *eh_hid = nullptr, *eh_hs = nullptr;
+    const int8_t* eh_h = nullptr;
+    int eh_rows = 0, eh_dim = 0, eh_kcand = 0, eh_tot = 0;
+    const int *eh_cnt = nullptr, *eh_ids = nullptr;
+    float* eh_lgs = nullptr;
+    int eh_row_of[4096], eh_idx_of[4096];
     const uint8_t* const* pf = nullptr;
     const volatile uint32_t* pf_stop = nullptr;
     uint32_t pf_val = 0;
@@ -677,6 +684,35 @@ struct CpuPool::Impl {
             W.sink = _mm512_reduce_or_epi32(acc);
             return;
         }
+        if (mode == 4) {
+            const int nw = (int) w.size();
+            const int c0 = i * eh_tot / nw, c1 = (i + 1) * eh_tot / nw;
+            const int dim = eh_dim, kcand = eh_kcand;
+            for (int c = c0; c < c1; ++c) {
+                const int r = eh_row_of[c], idx = eh_idx_of[c];
+                const int id = eh_ids[(size_t) r * kcand + idx];
+                const float* hv = eh_hid + (size_t) r * dim;
+                const int8_t* ww = eh_h + (size_t) id * dim;
+                const float* gs = eh_hs + (size_t) id * (dim / 32);
+                if (c + 1 < c1) {
+                    const int nid = eh_ids[(size_t) eh_row_of[c + 1] * kcand + eh_idx_of[c + 1]];
+                    const char* np = (const char*) (eh_h + (size_t) nid * dim);
+                    _mm_prefetch(np, _MM_HINT_T0); _mm_prefetch(np + 64, _MM_HINT_T0);
+                    _mm_prefetch(np + 128, _MM_HINT_T0); _mm_prefetch(np + 192, _MM_HINT_T0);
+                }
+                __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+                for (int d = 0; d < dim; d += 32) {
+                    if (d + 256 < dim) _mm_prefetch((const char*) (ww + d + 256), _MM_HINT_T0);
+                    const __m512 sc = _mm512_set1_ps(gs[d >> 5]);
+                    const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (ww + d))));
+                    const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (ww + d + 16))));
+                    acc0 = _mm512_fmadd_ps(_mm512_mul_ps(w0, _mm512_loadu_ps(hv + d)), sc, acc0);
+                    acc1 = _mm512_fmadd_ps(_mm512_mul_ps(w1, _mm512_loadu_ps(hv + d + 16)), sc, acc1);
+                }
+                eh_lgs[(size_t) r * kcand + idx] = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+            }
+            return;
+        }
         if (mode == 3) {
             const int nw = (int) w.size();
             const int t0 = i * T / nw, t1 = (i + 1) * T / nw;
@@ -801,6 +837,60 @@ CpuPool::~CpuPool() {
     for (auto& t : p_->th) t.join();
 }
 int CpuPool::threads() const { return (int) p_->w.size(); }
+void CpuPool::exact_head(const float* hhid, const int8_t* hhead, const float* hhead_s, int rows, int dim, int kcand,
+                         const int* cnt, const int* ids, float* lgs, int* best) {
+    Impl& P = *p_;
+    int tot = 0;
+    for (int r = 0; r < rows; ++r) {
+        const int n = std::min(cnt[r], kcand);
+        for (int i = 0; i < n && tot < 4096; ++i) { P.eh_row_of[tot] = r; P.eh_idx_of[tot] = i; ++tot; }
+    }
+    if (tot <= 0) { for (int r = 0; r < rows; ++r) best[r] = 0; return; }
+    P.eh_hid = hhid; P.eh_h = hhead; P.eh_hs = hhead_s;
+    P.eh_rows = rows; P.eh_dim = dim; P.eh_kcand = kcand; P.eh_tot = tot;
+    P.eh_cnt = cnt; P.eh_ids = ids; P.eh_lgs = lgs;
+    if (tot >= 16 && P.w.size() > 1) {
+        P.mode = 4; P.total = (int) P.w.size();
+        P.done.store(0, std::memory_order_relaxed);
+        ++P.epoch;
+        if (!P.hot.load(std::memory_order_relaxed)) {
+            { std::lock_guard<std::mutex> lk(P.mu); P.head.store((uint64_t) P.epoch << 32, std::memory_order_release); }
+            P.cv.notify_all();
+        } else {
+            P.head.store((uint64_t) P.epoch << 32, std::memory_order_release);
+        }
+        P.drain(P.epoch, P.w[0]);
+        while (P.done.load(std::memory_order_acquire) != P.total) _mm_pause();
+        P.mode = 0;
+    } else {
+        for (int c = 0; c < tot; ++c) {
+            const int r = P.eh_row_of[c], idx = P.eh_idx_of[c];
+            const int id = ids[(size_t) r * kcand + idx];
+            const float* hv = hhid + (size_t) r * dim;
+            const int8_t* ww = hhead + (size_t) id * dim;
+            const float* gs = hhead_s + (size_t) id * (dim / 32);
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            for (int d = 0; d < dim; d += 32) {
+                const __m512 sc = _mm512_set1_ps(gs[d >> 5]);
+                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (ww + d))));
+                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128((const __m128i*) (ww + d + 16))));
+                acc0 = _mm512_fmadd_ps(_mm512_mul_ps(w0, _mm512_loadu_ps(hv + d)), sc, acc0);
+                acc1 = _mm512_fmadd_ps(_mm512_mul_ps(w1, _mm512_loadu_ps(hv + d + 16)), sc, acc1);
+            }
+            lgs[(size_t) r * kcand + idx] = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+        }
+    }
+    for (int r = 0; r < rows; ++r) {
+        const int n = std::min(cnt[r], kcand);
+        float bv = -INFINITY; int bi = 0;
+        for (int i = 0; i < n; ++i) {
+            const float v = lgs[(size_t) r * kcand + i];
+            const int id = ids[(size_t) r * kcand + i];
+            if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+        }
+        best[r] = bi;
+    }
+}
 void CpuPool::awake(bool on) {
     { std::lock_guard<std::mutex> lk(p_->mu); p_->hot = on; }
     if (on) p_->cv.notify_all();
