@@ -69,6 +69,7 @@ class Engine:
         self.req_lock = threading.Lock()
         self.next_rid = 1
         self.pending: dict[int, dict] = {}
+        self._closing = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -86,6 +87,9 @@ class Engine:
                         st["err"] = RuntimeError("the engine ended during a request")
                         st["ev"].set()
                     self.pending.clear()
+                if not self._closing:
+                    log("engine exited unexpectedly (code", self.p.poll(), "), shutting down server")
+                    os._exit(1)
                 return
             line = line.rstrip("\n")
             if line.startswith("BT "):
@@ -166,6 +170,7 @@ class Engine:
         return st["res"]
 
     def close(self):
+        self._closing = True
         try:
             self.p.stdin.close()
             self.p.wait(timeout=20)

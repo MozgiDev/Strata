@@ -669,9 +669,9 @@ __global__ void __launch_bounds__(256) k_iscore4(const float* __restrict__ iq, c
 }
 /// k_iscore4 in integers (NC_IDXQ, 8-bit keys): quantizes each query head once in registers across the 16 lanes,
 /// reads each 8-bit key as uint2 (8 bytes) + 1 scale on lane 0, computes 2 dp4a per (row, head).
-template <int R>
+template <int R, bool F16 = false>
 __global__ void __launch_bounds__(256) k_iscore4q(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
-                                                  const Ctl* C, float* __restrict__ sc, int ctx, int t0) {
+                                                  const Ctl* C, void* __restrict__ sc_v, int ctx, int t0) {
     const int p0 = C->pos + t0, nkmax = p0 + R;
     if (nkmax <= kTopAtt) return;
     const int l = threadIdx.x & 15, half = (threadIdx.x >> 4) & 1, warp = threadIdx.x >> 5;
@@ -721,7 +721,9 @@ __global__ void __launch_bounds__(256) k_iscore4q(const float* __restrict__ iq, 
                     float s = 0.f;
 #pragma unroll
                     for (int h = 0; h < 4; ++h) s = fmaf(w[r][h], (float) max(d[r][h], 0), s);
-                    sc[(size_t) r * ctx + n] = s * ksc;
+                    const float val = s * ksc;
+                    if constexpr (F16) ((uint16_t*) sc_v)[(size_t) r * ctx + n] = __half_as_ushort(__float2half_rn(fmaxf(0.f, val)));
+                    else ((float*) sc_v)[(size_t) r * ctx + n] = val;
                 }
     }
 }
@@ -793,8 +795,9 @@ __global__ void __launch_bounds__(256) k_iscore16(const float* __restrict__ iq, 
 /// k_iscore16 in integers (NC_IDXQ, 8-bit keys only): each row's 4 query heads quantized to int8 (one scale per head),
 /// the keys' int8 codes as stored, dp4a over the 128 dims; score = sum_h w_h relu(dot) sq_h sk.  Tiles of 128 keys,
 /// thread = (8 keys, 1 row) as in k_iscore16.
+template <bool F16 = false>
 __global__ void __launch_bounds__(256) k_iscore16q(const float* __restrict__ iq, const float* __restrict__ mq, int ldr, const __half* __restrict__ IK,
-                                                   const Ctl* C, float* __restrict__ sc, int ctx, int t0, int n) {
+                                                   const Ctl* C, void* __restrict__ sc_v, int ctx, int t0, int n) {
     const int p0 = C->pos + t0, nkmax = p0 + n;
     if (nkmax <= kTopAtt) return;
     __shared__ int4 qs4[16 * 32];          // [row][dim word 0..31]: the 4 heads' words (int4 = heads 0..3)
@@ -847,16 +850,48 @@ __global__ void __launch_bounds__(256) k_iscore16q(const float* __restrict__ iq,
             }
         }
         if (row < n) {
-            float* o = sc + (size_t) row * ctx;
+            if constexpr (F16) {
+                uint16_t* o = (uint16_t*) sc_v + (size_t) row * ctx;
+                const int kb = k0 + kg * 8;
+                if (kb + 7 < nkr) {
+                    uint16_t hv[8];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int key = k0 + kg * 8 + j;
-                if (key < nkr) {
-                    const float d = kd[kg * 8 + j];
-                    float s = 0.f;
+                    for (int j = 0; j < 8; ++j) {
+                        float s = 0.f;
 #pragma unroll
-                    for (int h = 0; h < 4; ++h) s = fmaf(w[row][h], (float) max(a[j][h], 0), s);
-                    o[key] = s * d;
+                        for (int h = 0; h < 4; ++h) s = fmaf(w[row][h], (float) max(a[j][h], 0), s);
+                        hv[j] = __half_as_ushort(__float2half_rn(fmaxf(0.f, s * kd[kg * 8 + j])));
+                    }
+                    uint4 v;
+                    v.x = (uint32_t) hv[0] | ((uint32_t) hv[1] << 16);
+                    v.y = (uint32_t) hv[2] | ((uint32_t) hv[3] << 16);
+                    v.z = (uint32_t) hv[4] | ((uint32_t) hv[5] << 16);
+                    v.w = (uint32_t) hv[6] | ((uint32_t) hv[7] << 16);
+                    *(uint4*) (o + kb) = v;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int key = kb + j;
+                        if (key < nkr) {
+                            float s = 0.f;
+#pragma unroll
+                            for (int h = 0; h < 4; ++h) s = fmaf(w[row][h], (float) max(a[j][h], 0), s);
+                            o[key] = __half_as_ushort(__float2half_rn(fmaxf(0.f, s * kd[kg * 8 + j])));
+                        }
+                    }
+                }
+            } else {
+                float* o = (float*) sc_v + (size_t) row * ctx;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int key = k0 + kg * 8 + j;
+                    if (key < nkr) {
+                        const float d = kd[kg * 8 + j];
+                        float s = 0.f;
+#pragma unroll
+                        for (int h = 0; h < 4; ++h) s = fmaf(w[row][h], (float) max(a[j][h], 0), s);
+                        o[key] = s * d;
+                    }
                 }
             }
         }
@@ -1027,6 +1062,154 @@ __global__ void __launch_bounds__(1024) k_topsel(const float* __restrict__ sc, c
         const uint32_t u = ord_key(__ldg(s + n));
         if (u > thr) sel[atomicAdd(&cnt, 1)] = n;
         else if (u == thr && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = n;
+    }
+}
+/// Exact top-kTopAtt selection over non-negative FP16 (uint16_t) indexer scores: 2x less VRAM traffic (uint4 = 8 scores/load),
+/// 12-bit top bin (h >> 3) + 3-bit sub-bin (h & 7) -> guaranteed exact in 2 scans (or 3 if >3072 ties in threshold bin).
+__global__ void __launch_bounds__(1024) k_topsel16(const uint16_t* __restrict__ sc, const Ctl* C, int ctx, int* __restrict__ sels, int t0 = 0) {
+    const int t = blockIdx.x, nk = C->pos + t0 + t + 1, id = threadIdx.x, lane = id & 31;
+    if (nk <= kTopAtt) return;
+    const uint16_t* s = sc + (size_t) t * ctx;
+    int* sel = sels + (size_t) t * kTopAtt;
+    constexpr int kTieMax = 3072;
+    __shared__ int hist[4096], tie_n[kTieMax];
+    __shared__ uint8_t tie_lo[kTieMax];
+    __shared__ uint32_t bin0_s, sub0_s;
+    __shared__ int need, cnt, eq, ntie, eq0_cnt, dummy_c;
+    if (id == 0) { need = kTopAtt; cnt = 0; eq = 0; ntie = 0; eq0_cnt = 0; }
+    for (int i = id; i < 4096; i += 1024) hist[i] = 0;
+    __syncthreads();
+    // Pass 1: uint4 vectorized scan (8 uint16 scores per 128-bit load)
+    const int nk8 = nk >> 3;
+    int z_loc = 0;
+    auto bin_one = [&](uint32_t h) {
+        const uint32_t b = h >> 3;
+        if (b) atomicAdd(&hist[b], 1); else ++z_loc;
+    };
+    for (int i = id; i < nk8; i += 1024) {
+        const uint4 v = __ldg((const uint4*) s + i);
+        bin_one(v.x & 0xffffu); bin_one(v.x >> 16);
+        bin_one(v.y & 0xffffu); bin_one(v.y >> 16);
+        bin_one(v.z & 0xffffu); bin_one(v.z >> 16);
+        bin_one(v.w & 0xffffu); bin_one(v.w >> 16);
+    }
+    for (int n = nk8 * 8 + id; n < nk; n += 1024) bin_one(__ldg(s + n));
+#pragma unroll
+    for (int d = 16; d; d >>= 1) z_loc += __shfl_xor_sync(0xffffffffu, z_loc, d);
+    if (lane == 0 && z_loc) atomicAdd(&hist[0], z_loc);
+    __syncthreads();
+    if (id < 32) {
+        int base = 0;
+        for (int hi = 4096; hi > 0; hi -= 32) {
+            const int b = hi - 1 - id, c = hist[b];
+            int incl = c;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) { const int o = __shfl_up_sync(0xffffffffu, incl, d); if (id >= d) incl += o; }
+            const int tot = __shfl_sync(0xffffffffu, incl, 31);
+            if (base + tot >= need) {
+                const unsigned m = __ballot_sync(0xffffffffu, base + incl >= need);
+                const int ln = __ffs(m) - 1, bin = hi - 1 - ln;
+                const int before = __shfl_sync(0xffffffffu, incl - c, ln);
+                const int c_bin = __shfl_sync(0xffffffffu, c, ln);
+                if (id == 0) { need -= base + before; bin0_s = (uint32_t) bin; eq0_cnt = c_bin; }
+                break;
+            }
+            base += tot;
+        }
+    }
+    __syncthreads();
+    const uint32_t b0 = bin0_s;
+    const bool gather = eq0_cnt <= kTieMax;
+    if (!gather && id < 8) hist[id] = 0;
+    __syncthreads();
+    // Pass 2: emit > b0 via warp-aggregated writes; gather == b0 (or count 8 sub-bins if > kTieMax ties)
+    auto emit_one = [&](int idx, uint32_t h, bool valid) {
+        const uint32_t b = h >> 3;
+        const bool gt = valid && b > b0;
+        const bool eqb = valid && b == b0;
+        const unsigned mg = __ballot_sync(0xffffffffu, gt);
+        if (mg) {
+            int base = 0;
+            if (lane == 0) base = atomicAdd(&cnt, __popc(mg));
+            base = __shfl_sync(0xffffffffu, base, 0);
+            if (gt) sel[base + __popc(mg & ((1u << lane) - 1u))] = idx;
+        }
+        if (gather) {
+            const unsigned me = __ballot_sync(0xffffffffu, eqb);
+            if (me) {
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&ntie, __popc(me));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (eqb) { const int k = base + __popc(me & ((1u << lane) - 1u)); tie_n[k] = idx; tie_lo[k] = (uint8_t) (h & 7u); }
+            }
+        } else if (eqb) {
+            atomicAdd(&hist[h & 7u], 1);
+        }
+    };
+    const int nk8_w = (nk8 + 31) & ~31;
+    for (int i = id; i < nk8_w; i += 1024) {
+        const bool valid = i < nk8;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (valid) v = __ldg((const uint4*) s + i);
+        const int b_idx = i * 8;
+        emit_one(b_idx + 0, v.x & 0xffffu, valid); emit_one(b_idx + 1, v.x >> 16, valid);
+        emit_one(b_idx + 2, v.y & 0xffffu, valid); emit_one(b_idx + 3, v.y >> 16, valid);
+        emit_one(b_idx + 4, v.z & 0xffffu, valid); emit_one(b_idx + 5, v.z >> 16, valid);
+        emit_one(b_idx + 6, v.w & 0xffffu, valid); emit_one(b_idx + 7, v.w >> 16, valid);
+    }
+    if (nk8 * 8 < nk) {
+        const int n = nk8 * 8 + id;
+        if (n < nk) {
+            const uint32_t h = __ldg(s + n), b = h >> 3;
+            if (b > b0) sel[atomicAdd(&cnt, 1)] = n;
+            else if (b == b0) {
+                if (gather) { const int k = atomicAdd(&ntie, 1); tie_n[k] = n; tie_lo[k] = (uint8_t) (h & 7u); }
+                else atomicAdd(&hist[h & 7u], 1);
+            }
+        }
+    }
+    __syncthreads();
+    if (need <= 0) return;
+    if (gather) {
+        const int nt = ntie;
+        if (nt <= 0) return;
+        if (id < 8) hist[id] = 0;
+        __syncthreads();
+        for (int k = id; k < nt; k += 1024) atomicAdd(&hist[tie_lo[k]], 1);
+        __syncthreads();
+        if (id == 0) {
+            int rem = need;
+            for (int sb = 7; sb >= 0; --sb) {
+                if (hist[sb] >= rem) { sub0_s = (uint32_t) sb; need = rem; break; }
+                rem -= hist[sb];
+            }
+        }
+        __syncthreads();
+        const uint32_t s0 = sub0_s;
+        const int nd = need;
+        for (int k = id; k < nt; k += 1024) {
+            const uint32_t lo = tie_lo[k];
+            if (lo > s0) sel[atomicAdd(&cnt, 1)] = tie_n[k];
+            else if (lo == s0 && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = tie_n[k];
+        }
+    } else {
+        if (id == 0) {
+            int rem = need;
+            for (int sb = 7; sb >= 0; --sb) {
+                if (hist[sb] >= rem) { sub0_s = (uint32_t) sb; need = rem; break; }
+                rem -= hist[sb];
+            }
+        }
+        __syncthreads();
+        const uint32_t thr16 = (b0 << 3) | sub0_s;
+        const int nd = need;
+        for (int n = id; n < nk; n += 1024) {
+            const uint32_t h = __ldg(s + n);
+            if ((h >> 3) == b0) {
+                if (h > thr16) sel[atomicAdd(&cnt, 1)] = n;
+                else if (h == thr16 && atomicAdd(&eq, 1) < nd) sel[atomicAdd(&cnt, 1)] = n;
+            }
+        }
     }
 }
 /// One block: 64 keys for the 16 query heads (8 warps, 2 heads each).  part: [chunk][head][max, sum, sum p v]

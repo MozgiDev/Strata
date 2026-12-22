@@ -164,6 +164,59 @@ void down_slice_1_u8(const uint8_t* __restrict base, const Act2U8& act, float wt
         _mm512_store_ps(dst + i * 16, _mm512_fmadd_ps(y[i], vw, _mm512_load_ps(dst + i * 16)));
 }
 
+/// Register-resident sparse VBMI+VNNI w2 for nt == 2: holds all 16 output ZMM accumulators (y0[8], y1[8]) in registers across 128 blocks!
+void down_slice_vnni_2(const uint8_t* __restrict base, const Act2U8* __restrict a, const VnniPlan& P,
+                       const int* __restrict tok, const float* __restrict wt, float (*out)[kLat], int s) {
+    const __m512i tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kTabS8));
+    const __m512i tr = _mm512_load_si512(kTrans4x16);
+    const __m512i lo4 = _mm512_set1_epi8(15);
+    constexpr int PF = 4;
+    for (int p = 0; p < PF; ++p) pf_block(base + (size_t) p * kW2ColBlk, P.bm[p].umask);
+    __m512 y0[8], y1[8];
+    for (int i = 0; i < 8; ++i) { y0[i] = _mm512_setzero_ps(); y1[i] = _mm512_setzero_ps(); }
+    for (int b = 0; b < 128; ++b) {
+        if (b + PF < 128) pf_block(base + (size_t) (b + PF) * kW2ColBlk, P.bm[b + PF].umask);
+        const int ng = P.bm[b].ngrp;
+        if (!ng) continue;
+        const uint8_t* sb = base + (size_t) b * kW2ColBlk;
+        const uint8_t* cols = sb + 128;
+        const uint8_t* lcs = P.bm[b].lc;
+        const uint32_t* pbase = P.pa + (size_t) b * 16;
+        const __m512 as0 = _mm512_broadcastss_ps(_mm_load_ss(&a[0].s[b]));
+        const __m512 as1 = _mm512_broadcastss_ps(_mm_load_ss(&a[1].s[b]));
+        for (int q = 0; q < 4; ++q) {
+            __m512i alo0 = _mm512_setzero_si512(), alo1 = _mm512_setzero_si512();
+            __m512i ahi0 = _mm512_setzero_si512(), ahi1 = _mm512_setzero_si512();
+            for (int k = 0; k < ng; ++k) {
+                __m512i z = _mm512_castsi128_si512(_mm_load_si128((const __m128i*) (cols + (size_t) lcs[k * 4 + 0] * 64 + q * 16)));
+                z = _mm512_inserti32x4(z, _mm_load_si128((const __m128i*) (cols + (size_t) lcs[k * 4 + 1] * 64 + q * 16)), 1);
+                z = _mm512_inserti32x4(z, _mm_load_si128((const __m128i*) (cols + (size_t) lcs[k * 4 + 2] * 64 + q * 16)), 2);
+                z = _mm512_inserti32x4(z, _mm_load_si128((const __m128i*) (cols + (size_t) lcs[k * 4 + 3] * 64 + q * 16)), 3);
+                const __m512i zt = _mm512_permutexvar_epi8(tr, z);
+                const __m512i wl = _mm512_shuffle_epi8(tab, _mm512_and_si512(zt, lo4));
+                const __m512i wh = _mm512_shuffle_epi8(tab, _mm512_and_si512(_mm512_srli_epi16(zt, 4), lo4));
+                const __m512i p0 = _mm512_broadcastd_epi32(_mm_loadu_si32(pbase + (size_t) k * 2));
+                const __m512i p1 = _mm512_broadcastd_epi32(_mm_loadu_si32(pbase + (size_t) k * 2 + 1));
+                alo0 = _mm512_dpbusd_epi32(alo0, p0, wl);
+                alo1 = _mm512_dpbusd_epi32(alo1, p1, wl);
+                ahi0 = _mm512_dpbusd_epi32(ahi0, p0, wh);
+                ahi1 = _mm512_dpbusd_epi32(ahi1, p1, wh);
+            }
+            const __m512 scl = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) (sb + q * 32))), 23));
+            const __m512 sch = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) (sb + q * 32 + 16))), 23));
+            y0[2 * q]     = _mm512_fmadd_ps(_mm512_cvtepi32_ps(alo0), _mm512_mul_ps(scl, as0), y0[2 * q]);
+            y0[2 * q + 1] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ahi0), _mm512_mul_ps(sch, as0), y0[2 * q + 1]);
+            y1[2 * q]     = _mm512_fmadd_ps(_mm512_cvtepi32_ps(alo1), _mm512_mul_ps(scl, as1), y1[2 * q]);
+            y1[2 * q + 1] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ahi1), _mm512_mul_ps(sch, as1), y1[2 * q + 1]);
+        }
+    }
+    const __m512 vw0 = _mm512_set1_ps(wt[0]), vw1 = _mm512_set1_ps(wt[1]);
+    float* o0 = out[tok[0]] + s * 128;
+    float* o1 = out[tok[1]] + s * 128;
+    for (int i = 0; i < 8; ++i) _mm512_store_ps(o0 + i * 16, _mm512_fmadd_ps(y0[i], vw0, _mm512_load_ps(o0 + i * 16)));
+    for (int i = 0; i < 8; ++i) _mm512_store_ps(o1 + i * 16, _mm512_fmadd_ps(y1[i], vw1, _mm512_load_ps(o1 + i * 16)));
+}
+
 /// Sparse VBMI+VNNI w2 for nt = 2..8: branchless, skips all zero columns, register-resident q-tiled accumulators.
 template <int NT>
 void down_slice_vnni_small(const uint8_t* __restrict base, const Act2U8* __restrict a, const VnniPlan& P,
@@ -445,8 +498,9 @@ struct CpuPool::Impl {
     int n = 0, T = 0, total = 0;
     static constexpr int kPfBytes = 65536, kPfChunks = (int) (kRec / kPfBytes);
     static_assert(kRec % kPfBytes == 0);
-    int mode = 0;                                  // 0 = experts, 1 = prefetch, 2 = parallel reduce
+    int mode = 0;                                  // 0 = experts, 1 = prefetch, 2 = parallel reduce, 3 = parallel quant
     uint32_t moe_ep = 0;
+    const float* x_in = nullptr;
     float* out_dst = nullptr;
     const uint8_t* const* pf = nullptr;
     const volatile uint32_t* pf_stop = nullptr;
@@ -570,7 +624,7 @@ struct CpuPool::Impl {
         const uint8_t* base = J.rec + kRec / 2 + (size_t) s * 128 * kW2ColBlk;
         switch (J.nt) {
             case 1: down_slice_1_u8(base, S.a2u[0], J.w[0], W.out[J.tok[0]] + s * 128); break;
-            case 2: down_slice_vnni_small<2>(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
+            case 2: down_slice_vnni_2(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
             case 3: down_slice_vnni_small<3>(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
             case 4: down_slice_vnni_small<4>(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
             case 5: down_slice_vnni_small<5>(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
@@ -621,6 +675,12 @@ struct CpuPool::Impl {
                 acc = _mm512_or_si512(_mm512_or_si512(acc, _mm512_load_si512(p + k)),
                                       _mm512_or_si512(_mm512_or_si512(_mm512_load_si512(p + k + 64), _mm512_load_si512(p + k + 128)), _mm512_load_si512(p + k + 192)));
             W.sink = _mm512_reduce_or_epi32(acc);
+            return;
+        }
+        if (mode == 3) {
+            const int nw = (int) w.size();
+            const int t0 = i * T / nw, t1 = (i + 1) * T / nw;
+            for (int t = t0; t < t1; ++t) quant<kLat>(x_in + (size_t) t * kLat, a1[t]);
             return;
         }
         if (mode == 2) {
@@ -763,7 +823,22 @@ void CpuPool::prefetch(const uint8_t* const* recs, int n, const volatile uint32_
 void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) {
     Impl& P = *p_;
     if (n <= 0) { memset(out, 0, sizeof(float) * (size_t) T * kLat); return; }
-    for (int t = 0; t < T; ++t) quant<kLat>(x + (size_t) t * kLat, P.a1[t]);
+    if (T >= 32 && P.w.size() > 1) {
+        P.mode = 3; P.x_in = x; P.T = T; P.total = (int) P.w.size();
+        P.done.store(0, std::memory_order_relaxed);
+        ++P.epoch;
+        if (!P.hot.load(std::memory_order_relaxed)) {
+            { std::lock_guard<std::mutex> lk(P.mu); P.head.store((uint64_t) P.epoch << 32, std::memory_order_release); }
+            P.cv.notify_all();
+        } else {
+            P.head.store((uint64_t) P.epoch << 32, std::memory_order_release);
+        }
+        P.drain(P.epoch, P.w[0]);
+        while (P.done.load(std::memory_order_acquire) != P.total) _mm_pause();
+        P.mode = 0;
+    } else {
+        for (int t = 0; t < T; ++t) quant<kLat>(x + (size_t) t * kLat, P.a1[t]);
+    }
     for (int j = 0, off = 0; j < n; ++j) {
         if (jobs[j].nt >= 3) {
             Act1* dst = P.lapool + off;

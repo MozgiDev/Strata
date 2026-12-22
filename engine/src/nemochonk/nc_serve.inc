@@ -283,14 +283,48 @@ void gdp_to_live(Engine& E, const uint8_t* src_vram) {
 /// recent 3..6 tokens match an earlier span (code edits, JSON, tool calls, quotes). 100% lossless via exact verification.
 struct SuffixDrafter {
     static constexpr int kOrder = 4, kLong = 6, kSlots = 4, kMaxIndex = 65536;
+    static constexpr uint32_t kMask = 131071u;   // 131072 flat slots (50% max load, 0 per-node heap allocs)
     struct PosList {
         int pos[kSlots];
         uint8_t cnt = 0, head = 0;
         void push(int p) { pos[head] = p; head = (uint8_t) ((head + 1) & (kSlots - 1)); if (cnt < kSlots) ++cnt; }
     };
-    std::unordered_map<uint64_t, PosList> idx4, idx6;
+    struct Entry {
+        uint64_t key = 0;   // 0 = empty (keys are forced non-zero)
+        PosList pl;
+    };
+    struct FlatTable {
+        std::vector<Entry> t;
+        void reset() {
+            if (t.size() != kMask + 1) t.assign(kMask + 1, Entry{});
+            else memset(t.data(), 0, t.size() * sizeof(Entry));
+        }
+        void insert(uint64_t k, int p) {
+            k |= 1ull;
+            uint32_t idx = (uint32_t) k & kMask;
+            for (int probe = 0; probe < 8; ++probe) {
+                Entry& e = t[(idx + (uint32_t) probe) & kMask];
+                if (e.key == 0 || e.key == k) { e.key = k; e.pl.push(p); return; }
+            }
+            Entry& e = t[idx];
+            e.key = k; e.pl = PosList{}; e.pl.push(p);
+        }
+        const PosList* find(uint64_t k) const {
+            if (t.empty()) return nullptr;
+            k |= 1ull;
+            uint32_t idx = (uint32_t) k & kMask;
+            for (int probe = 0; probe < 8; ++probe) {
+                const Entry& e = t[(idx + (uint32_t) probe) & kMask];
+                if (e.key == 0) return nullptr;
+                if (e.key == k) return &e.pl;
+            }
+            return nullptr;
+        }
+    };
+    FlatTable idx4, idx6;
     size_t synced = 0;
-    int cur = -1;   // live cursor in `h`: next predicted index if valid
+    int cur = -1;      // live cursor in `h`: next predicted index if valid
+    int streak = 0;    // consecutive 100%-accepted LOOK batches (escalates T=8 -> T=16 on verified copy streaks)
 
     static uint64_t mix(uint64_t x) {
         x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
@@ -302,42 +336,40 @@ struct SuffixDrafter {
         return h;
     }
     void init(const std::vector<int>& h) {
-        idx4.clear(); idx6.clear(); cur = -1;
+        idx4.reset(); idx6.reset(); cur = -1; streak = 0;
         const size_t n = h.size();
         const size_t start = n > (size_t) kMaxIndex ? n - (size_t) kMaxIndex : 0;
         synced = start;
-        if (n > start + 16) { idx4.reserve(n - start); idx6.reserve(n - start); }
         sync(h);
     }
     void sync(const std::vector<int>& h) {
         for (; synced + 1 < h.size(); ++synced) {
-            if (synced + 1 >= (size_t) kOrder) idx4[hash_n(h.data() + synced + 1 - kOrder, kOrder)].push((int) synced);
-            if (synced + 1 >= (size_t) kLong)  idx6[hash_n(h.data() + synced + 1 - kLong,  kLong )].push((int) synced);
+            if (synced + 1 >= (size_t) kOrder) idx4.insert(hash_n(h.data() + synced + 1 - kOrder, kOrder), (int) synced);
+            if (synced + 1 >= (size_t) kLong)  idx6.insert(hash_n(h.data() + synced + 1 - kLong,  kLong ), (int) synced);
         }
     }
-    /// Proposes 3 (T=4) or 7 (T=8) continuation tokens matching a >=4-gram suffix of `h` (avoids T=5/6/7 graph capture).
+    /// Proposes 3 (T=4), 7 (T=8), or 15 (T=16 on verified live-cursor streak) continuation tokens matching a >=4-gram suffix.
     int propose(const std::vector<int>& h, int max_k, int* out) {
         sync(h);
         const int sz = (int) h.size();
         if (sz < kOrder + 1 || max_k < 3) return 0;
-        // Fast path: live cursor riding a verified match -> propose 7 (T=8) if available, else 3 (T=4)
+        // Fast path: live cursor riding a verified match -> escalate to 15 (T=16) after a full T=8 accept, else 7 (T=8) or 3 (T=4)
         if (cur >= kOrder && cur < sz - 1 && h[(size_t) (cur - 1)] == h.back()) {
             const int avail = std::min(max_k, sz - 1 - cur);
-            const int take = avail >= 7 ? 7 : (avail >= 3 ? 3 : 0);
+            const int take = (streak >= 1 && avail >= 15) ? 15 : (avail >= 7 ? 7 : (avail >= 3 ? 3 : 0));
             if (take > 0) {
                 for (int i = 0; i < take; ++i) out[i] = h[(size_t) (cur + i)];
                 return take;
             }
         }
-        cur = -1;
+        cur = -1; streak = 0;
         int best_end = -1, best_mlen = 0;
-        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl, int ord) {
+        auto scan = [&](const FlatTable& tbl, int ord) {
             if (sz < ord + 1) return;
-            auto it = tbl.find(hash_n(h.data() + sz - ord, ord));
-            if (it == tbl.end()) return;
-            const PosList& pl = it->second;
-            for (int s = 0; s < pl.cnt; ++s) {
-                const int end = pl.pos[(pl.head + kSlots - 1 - s) & (kSlots - 1)];
+            const PosList* pl = tbl.find(hash_n(h.data() + sz - ord, ord));
+            if (!pl) return;
+            for (int s = 0; s < pl->cnt; ++s) {
+                const int end = pl->pos[(pl->head + kSlots - 1 - s) & (kSlots - 1)];
                 if (end >= sz - 2 || end < ord - 1) continue;
                 int ml = 0;
                 while (ml < 32 && end - ml >= 0 && sz - 1 - ml >= 0 && h[(size_t) (end - ml)] == h[(size_t) (sz - 1 - ml)]) ++ml;
@@ -755,13 +787,13 @@ int serve(Engine& E, int win) {
             admit_pending();
             while (!active.empty()) {
                 if (active.size() == 1) {
-                    // Exact fast B == 1 path with SuffixDrafter (LOOK, 0 VRAM, up to 7 drafts) + adaptive MTP depth-1/2/3
+                    // Exact fast B == 1 path with SuffixDrafter (LOOK, 0 VRAM, up to 15 drafts) + adaptive MTP depth-1/2/3
                     static const int mtp_k = env_int("NC_MTP_K", 2);
                     static const bool use_look = env_int("NC_LOOK", 1) != 0;
-                    static const int look_max = std::max(2, std::min(7, env_int("NC_LOOK_MAX", 7)));
+                    static const int look_max = std::max(3, std::min(15, env_int("NC_LOOK_MAX", 15)));
                     ActiveReq& a = active[0];
                     const bool can_mtp = use_mtp && a.mtp_valid;
-                    if (a.pos + 9 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
+                    if (a.pos + 17 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
                     E.pos = a.pos; E.spos = a.spos;
                     E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
 
@@ -821,21 +853,21 @@ int serve(Engine& E, int win) {
                         }
                     };
 
-                    // Try zero-VRAM SuffixDrafter (LOOK) first: if it finds >= 2 matching continuation tokens, verify up to 7 in one step!
-                    int lbuf[8];
+                    // Try zero-VRAM SuffixDrafter (LOOK) first: if it finds >= 3 matching continuation tokens, verify up to 15 in one step!
+                    int lbuf[16];
                     int lk = 0;
                     if (use_look) {
                         if (!a.look_init) { a.look.init(a.ids); a.look_init = true; }
                         const int room = std::min(look_max, std::max(0, a.max_new - a.produced - 1));
-                        if (room >= 2) lk = a.look.propose(a.ids, room, lbuf);
+                        if (room >= 3) lk = a.look.propose(a.ids, room, lbuf);
                     }
-                    if (lk >= 2) {
-                        int tk[8];
+                    if (lk >= 3) {
+                        int tk[16];
                         tk[0] = a.nx;
                         for (int i = 0; i < lk; ++i) tk[i + 1] = lbuf[i];
                         const int T = lk + 1;
                         E.step(tk, T);
-                        int out_toks[8];
+                        int out_toks[16];
                         int n_out = 0;
                         int n_acc = 0;
                         std::vector<std::pair<int, double>> q1(1);
@@ -850,17 +882,18 @@ int serve(Engine& E, int win) {
                         }
                         if (n_acc == lk) out_toks[n_out++] = pick(E, lk, a.sp, a.rng);
                         a.look.advance(n_out);
-                        if (n_acc < lk) a.look.cur = -1;
+                        if (n_acc < lk) { a.look.cur = -1; a.look.streak = 0; }
+                        else if (lk >= 7) ++a.look.streak;
                         // Check if suffix cursor still has a continuation; if so, skip mtp_step (~0.01 ms kvzero), else prime MTP!
                         bool alive = true;
                         for (int i = 0; i < n_out && alive; ++i) alive = emit_b1(out_toks[i]);
                         int next_lk = 0;
-                        if (alive && use_look && a.max_new - a.produced > 2) {
-                            int tmp_l[8];
+                        if (alive && use_look && a.max_new - a.produced > 3) {
+                            int tmp_l[16];
                             next_lk = a.look.propose(a.ids, std::min(look_max, a.max_new - a.produced - 1), tmp_l);
                         }
                         if (can_mtp) {
-                            if (next_lk >= 2 || !alive) {
+                            if (next_lk >= 3 || !alive) {
                                 E.mtp_skip(n_out);
                                 a.d = -1; a.qd.clear(); a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
                             } else {
@@ -869,7 +902,7 @@ int serve(Engine& E, int win) {
                             }
                         }
                         E.pos += n_out; a.pos = E.pos; a.spos = E.spos; a.nx = out_toks[n_out - 1];
-                        if (alive && can_mtp && next_lk < 2) maybe_chain_drafts(n_out - 1);
+                        if (alive && can_mtp && next_lk < 3) maybe_chain_drafts(n_out - 1);
                         if (!alive) finish_slot(0);
                         admit_pending();
                         continue;

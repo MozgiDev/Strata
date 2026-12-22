@@ -138,7 +138,7 @@ struct Engine {
     int *grp_ord = nullptr, *grp_rk = nullptr;
     int maxT = 512;
     int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
-    float *xn = nullptr, *iqv = nullptr, *isc = nullptr, *isc_dyn = nullptr; bool lng = false;   // the indexer, in graphs for more than kTopAtt keys
+    float *xn = nullptr, *iqv = nullptr, *isc = nullptr, *isc_dyn = nullptr; bool lng = false, isc16 = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
     static constexpr int kMaxBatch = 4;
     static constexpr size_t kGdpS = sizeof(float) * kHeads * kVd * kKd;
@@ -350,13 +350,15 @@ struct Engine {
         xn = (float*) (scratch + o); o += sz_xn;
         part = (float*) (scratch + o); o += sz_part;
         if (dbg_idx) {
-            isc_cap = std::max(ctx > 0 ? ctx : 65536, 65536);
+            isc16 = false;
+            isc_cap = (std::max(ctx > 0 ? ctx : 65536, 65536) + 7) & ~7;
             mq = dev<float>(T * kMqaRows); iqv = dev<float>(T * 512); isc = dev<float>((size_t) kHeadRows * isc_cap);
         } else {
+            isc16 = kv8 && env_int("NC_IDX16", 1) != 0 && env_int("NC_IDXQ", 1) != 0 && env_int("NC_ISC16", 0) != 0;
             mq = (float*) (scratch + o); o += sz_mq;
             iqv = (float*) (scratch + o); o += sz_iqv;
             isc = (float*) (scratch + o);
-            isc_cap = (int) ((arena - o) / ((size_t) kHeadRows * 4));
+            isc_cap = (int) ((arena - o) / ((size_t) kHeadRows * (isc16 ? 2 : 4))) & ~7;
         }
         // Phase C (MoE / Dense FFN): sh | up2 | h1 | (hq + hd  or  att_exp)
         sh = (float*) scratch;
@@ -437,17 +439,18 @@ struct Engine {
     /// Grows the indexer score scratch buffer on demand if a conversation passes the free arena capacity (~760k tokens).
     void ensure_isc(int need) {
         if (need <= isc_cap) return;
-        const int nc = std::min(ctx, std::max(need, isc_cap + 262144));
+        const int nc = (std::min(ctx, std::max(need, isc_cap + 262144)) + 7) & ~7;
         CK(cudaStreamSynchronize(st));
         for (auto& kv_g : graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
         graphs.clear();
         for (auto& kv_g : seg_graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
         seg_graphs.clear();
         if (isc_dyn) { cudaFree(isc_dyn); isc_dyn = nullptr; }
-        isc_dyn = dev<float>((size_t) kHeadRows * nc, false);
+        const size_t el_bytes = isc16 ? 2 : 4;
+        isc_dyn = (float*) dev<uint8_t>((size_t) kHeadRows * nc * el_bytes, false);
         isc = isc_dyn;
         isc_cap = nc;
-        fprintf(stderr, "dynamic context: indexer buffer expanded to %d tokens (%.1f MiB)\n", isc_cap, (double) kHeadRows * isc_cap * 4.0 / 1048576.0);
+        fprintf(stderr, "dynamic context: indexer buffer expanded to %d tokens (%.1f MiB)\n", isc_cap, (double) kHeadRows * isc_cap * el_bytes / 1048576.0);
     }
     /// Reserves `bytes` at the top of the elastic expert pool (for KV caches and extra batch GDP states);
     /// with trim, returns freed slots to `free_sl` so the expert cache refills them.
@@ -653,18 +656,28 @@ struct Engine {
                 if (lng) {
                     static const bool it16 = env_int("NC_IDX16", 1) != 0 || kv8;   // the old kernel reads 16-bit keys only
                     static const bool idxq = env_int("NC_IDXQ", 1) != 0;
-                    if (it16 && n > 4 && kv8 && idxq) k_iscore16q<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
-                    else if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
-                    else if (it16 && n == 1 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    else if (it16 && n == 2 && kv8 && idxq) k_iscore4q<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    else if (it16 && n <= 4 && kv8 && idxq) k_iscore4q<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    else if (it16 && n <= 4) k_iscore4<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    else k_iscore<<<n * kIdxBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
-                    k_topsel<<<n, 1024, 0, st>>>(isc, C, isc_cap, sel, t0);
-                    static const int ts2 = env_int("NC_TOPSEL_X", 0);   // timing test: the selection again
-                    for (int x = 0; x < ts2; ++x) k_topsel<<<n, 1024, 0, st>>>(isc, C, isc_cap, sel, t0);
+                    if (isc16) {
+                        if (n > 4) k_iscore16q<true><<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
+                        else if (n == 1) k_iscore4q<1, true><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else if (n == 2) k_iscore4q<2, true><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else k_iscore4q<4, true><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        k_topsel16<<<n, 1024, 0, st>>>((const uint16_t*) isc, C, isc_cap, sel, t0);
+                        static const int ts2 = env_int("NC_TOPSEL_X", 0);
+                        for (int x = 0; x < ts2; ++x) k_topsel16<<<n, 1024, 0, st>>>((const uint16_t*) isc, C, isc_cap, sel, t0);
+                    } else {
+                        if (it16 && n > 4 && kv8 && idxq) k_iscore16q<false><<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
+                        else if (it16 && n > 4) k_iscore16<<<kItBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0, n);
+                        else if (it16 && n == 1 && kv8 && idxq) k_iscore4q<1, false><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else if (it16 && n == 2 && kv8 && idxq) k_iscore4q<2, false><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else if (it16 && n <= 4 && kv8 && idxq) k_iscore4q<4, false><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else if (it16 && n == 1) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else if (it16 && n == 2) k_iscore4<2><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else if (it16 && n <= 4) k_iscore4<4><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        else k_iscore<<<n * kIdxBlocks, 256, 0, st>>>(iqv + (size_t) t0 * 512, mq + (size_t) t0 * kMqaRows, kMqaRows, l.IK, C, isc, isc_cap, t0);
+                        k_topsel<<<n, 1024, 0, st>>>(isc, C, isc_cap, sel, t0);
+                        static const int ts2 = env_int("NC_TOPSEL_X", 0);   // timing test: the selection again
+                        for (int x = 0; x < ts2; ++x) k_topsel<<<n, 1024, 0, st>>>(isc, C, isc_cap, sel, t0);
+                    }
                 }
                 P(7);
                 static const int asub = env_int("NC_ATT_SUB", 4);   // chunks of 32 keys per block (1: version 2)
@@ -1204,10 +1217,15 @@ struct Engine {
             for (int i = 0; i < B; ++i) {
                 if (bs[i].pos + 1 > kTopAtt) {
                     __half* IKi = (__half*) (kp.base[i] + (kv8 ? 512 : 1024));
-                    if (it16 && kv8 && idxq) k_iscore4q<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                    else if (it16) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                    else k_iscore<<<kIdxBlocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                    k_topsel<<<1, 1024, 0, st>>>(isc, C_b + i, isc_cap, sel + (size_t) i * kTopAtt, 0);
+                    if (isc16) {
+                        k_iscore4q<1, true><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                        k_topsel16<<<1, 1024, 0, st>>>((const uint16_t*) isc, C_b + i, isc_cap, sel + (size_t) i * kTopAtt, 0);
+                    } else {
+                        if (it16 && kv8 && idxq) k_iscore4q<1, false><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                        else if (it16) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                        else k_iscore<<<kIdxBlocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
+                        k_topsel<<<1, 1024, 0, st>>>(isc, C_b + i, isc_cap, sel + (size_t) i * kTopAtt, 0);
+                    }
                 }
             }
             if (asub == 4 && attq && kv8) {

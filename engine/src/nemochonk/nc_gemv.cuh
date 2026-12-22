@@ -286,8 +286,9 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
 template <int B, int T, int ACT>
 inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
+    static const int target_warps = getenv("NC_GVQ_WARPS") ? atoi(getenv("NC_GVQ_WARPS")) : 768;
     int ks = 1;
-    while (ks < 8 && groups * ks < 1536) ks *= 2;
+    while (ks < 8 && groups * ks < target_warps) ks *= 2;
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
     const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max(xbytes, ks > 1 ? red : (size_t) 0);
@@ -347,8 +348,9 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv3(const uint32_t* __restrict
 template <int B, int T, int ACT>
 inline void gemv3_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
+    static const int target_warps = getenv("NC_GVQ_WARPS") ? atoi(getenv("NC_GVQ_WARPS")) : 768;
     int ks = 1;
-    while (ks < 8 && groups * ks < 1536) ks *= 2;
+    while (ks < 8 && groups * ks < target_warps) ks *= 2;
     const int blocks = (groups + 8 / ks - 1) / (8 / ks);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max<size_t>((size_t) 6144 * 4, red);
     switch (ks) {
@@ -914,8 +916,9 @@ inline void gemm_launch(const uint32_t* W, const float* x, int ldx, float* y, in
 template <int B, int T, int ACT, bool SH>
 inline void gemv2_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
     const int groups = (rows + 31) / 32;
+    static const int target_warps = getenv("NC_GVQ_WARPS") ? atoi(getenv("NC_GVQ_WARPS")) : 768;
     int ks = 1;
-    while (ks < 8 && groups * ks < 1536) ks *= 2;
+    while (ks < 8 && groups * ks < target_warps) ks *= 2;
     // NC_GV_KS2: with T >= 2 and large shared x, cap warps/group only when groups >= 128 so small-row matrices (route, mqa out) keep full SM occupancy.
     static const int ks2 = getenv("NC_GV_KS2") ? atoi(getenv("NC_GV_KS2")) : 4;
     if (SH && T >= 2 && groups >= 128 && (size_t) T * cols * 4 > 16384) ks = std::min(ks, ks2);
