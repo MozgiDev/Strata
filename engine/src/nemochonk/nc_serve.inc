@@ -323,6 +323,8 @@ struct SuffixDrafter {
     };
     FlatTable idx4, idx6;
     size_t synced = 0;
+    size_t prev_len = 0;
+    uint64_t prev_tail_hash = 0;
     int cur = -1;      // live cursor in `h`: next predicted index if valid
     int streak = 0;    // consecutive 100%-accepted LOOK batches (escalates T=8 -> T=16 on verified copy streaks)
 
@@ -335,12 +337,24 @@ struct SuffixDrafter {
         for (int i = 0; i < n; ++i) h = mix(h ^ (uint32_t) p[i]) + (uint64_t) i;
         return h;
     }
-    void init(const std::vector<int>& h) {
-        idx4.reset(); idx6.reset(); cur = -1; streak = 0;
+    void init(const std::vector<int>& h, int keep = 0) {
+        cur = -1; streak = 0;
+        // Cross-turn incremental reuse: if this turn extends the exact prefix already indexed, sync only the new tokens!
+        if (keep >= 8 && (size_t) keep == prev_len && prev_len <= h.size()
+            && hash_n(h.data() + keep - 8, 8) == prev_tail_hash && !idx4.t.empty()
+            && h.size() - synced <= (size_t) kMaxIndex) {
+            sync(h);
+            return;
+        }
+        idx4.reset(); idx6.reset();
         const size_t n = h.size();
         const size_t start = n > (size_t) kMaxIndex ? n - (size_t) kMaxIndex : 0;
         synced = start;
         sync(h);
+    }
+    void remember(const std::vector<int>& h) {
+        prev_len = h.size();
+        prev_tail_hash = prev_len >= 8 ? hash_n(h.data() + prev_len - 8, 8) : 0;
     }
     void sync(const std::vector<int>& h) {
         for (; synced + 1 < h.size(); ++synced) {
@@ -406,7 +420,6 @@ struct ActiveReq {
     std::vector<std::pair<int, double>> qd, qd2, qd3;
     float d2_ema = 0.5f, d3_ema = 0.45f;
     int d2_skip = 0, d3_skip = 0;
-    SuffixDrafter look;
     bool look_init = false;
     bool mtp_valid = true;
     int produced = 0, prompt_len = 0, keep = 0, n_dr = 0, n_ac = 0;
@@ -787,8 +800,12 @@ int serve(Engine& E, int win) {
             admit_pending();
             while (!active.empty()) {
                 if (active.size() == 1) {
-                    // Exact fast B == 1 path with SuffixDrafter (LOOK, 0 VRAM, up to 15 drafts) + adaptive MTP depth-1/2/3
+                    // Exact fast B == 1 path with persistent SuffixDrafter (LOOK, 0 VRAM, up to 15 drafts) + adaptive MTP depth-1/2/3
+                    static SuffixDrafter g_look;
                     static const int mtp_k = env_int("NC_MTP_K", 2);
+                    static const float d2_thr = env_int("NC_D2_THR", 22) * 0.01f;
+                    static const float d3_thr = env_int("NC_D3_THR", 28) * 0.01f;
+                    static const int d_skip = env_int("NC_D_SKIP", 16);
                     static const bool use_look = env_int("NC_LOOK", 1) != 0;
                     static const int look_max = std::max(3, std::min(15, env_int("NC_LOOK_MAX", 15)));
                     ActiveReq& a = active[0];
@@ -838,12 +855,12 @@ int serve(Engine& E, int win) {
                     auto maybe_chain_drafts = [&](int from_row) {
                         a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
                         if (!can_mtp || mtp_k < 2 || a.d < 0 || a.pos + 5 >= E.ctx || a.produced + 3 >= a.max_new) return;
-                        if (a.d2_ema < 0.28f && ++a.d2_skip < 24) return;
+                        if (a.d2_ema < d2_thr && ++a.d2_skip < d_skip) return;
                         a.d2_skip = 0;
                         E.mtp_chain(from_row, a.d);
                         a.d2 = draft_into(0, a.qd2);
                         if (mtp_k >= 3 && a.d2 >= 0 && a.produced + 4 < a.max_new) {
-                            if (a.d3_ema >= 0.35f || ++a.d3_skip >= 24) {
+                            if (a.d3_ema >= d3_thr || ++a.d3_skip >= d_skip) {
                                 a.d3_skip = 0;
                                 E.pos += 1;
                                 E.mtp_chain(0, a.d2);
@@ -857,9 +874,9 @@ int serve(Engine& E, int win) {
                     int lbuf[16];
                     int lk = 0;
                     if (use_look) {
-                        if (!a.look_init) { a.look.init(a.ids); a.look_init = true; }
+                        if (!a.look_init) { g_look.init(a.ids, a.keep); a.look_init = true; }
                         const int room = std::min(look_max, std::max(0, a.max_new - a.produced - 1));
-                        if (room >= 3) lk = a.look.propose(a.ids, room, lbuf);
+                        if (room >= 3) lk = g_look.propose(a.ids, room, lbuf);
                     }
                     if (lk >= 3) {
                         int tk[16];
@@ -881,16 +898,16 @@ int serve(Engine& E, int win) {
                             ++n_acc;
                         }
                         if (n_acc == lk) out_toks[n_out++] = pick(E, lk, a.sp, a.rng);
-                        a.look.advance(n_out);
-                        if (n_acc < lk) { a.look.cur = -1; a.look.streak = 0; }
-                        else if (lk >= 7) ++a.look.streak;
+                        g_look.advance(n_out);
+                        if (n_acc < lk) { g_look.cur = -1; g_look.streak = 0; }
+                        else if (lk >= 7) ++g_look.streak;
                         // Check if suffix cursor still has a continuation; if so, skip mtp_step (~0.01 ms kvzero), else prime MTP!
                         bool alive = true;
                         for (int i = 0; i < n_out && alive; ++i) alive = emit_b1(out_toks[i]);
                         int next_lk = 0;
                         if (alive && use_look && a.max_new - a.produced > 3) {
                             int tmp_l[16];
-                            next_lk = a.look.propose(a.ids, std::min(look_max, a.max_new - a.produced - 1), tmp_l);
+                            next_lk = g_look.propose(a.ids, std::min(look_max, a.max_new - a.produced - 1), tmp_l);
                         }
                         if (can_mtp) {
                             if (next_lk >= 3 || !alive) {
@@ -903,7 +920,7 @@ int serve(Engine& E, int win) {
                         }
                         E.pos += n_out; a.pos = E.pos; a.spos = E.spos; a.nx = out_toks[n_out - 1];
                         if (alive && can_mtp && next_lk < 3) maybe_chain_drafts(n_out - 1);
-                        if (!alive) finish_slot(0);
+                        if (!alive) { g_look.sync(a.ids); g_look.remember(a.ids); finish_slot(0); }
                         admit_pending();
                         continue;
                     }
@@ -964,7 +981,7 @@ int serve(Engine& E, int win) {
                         alive = emit_b1(s0);
                         if (alive) maybe_chain_drafts(0);
                     }
-                    if (!alive) finish_slot(0);
+                    if (!alive) { if (use_look) { g_look.sync(a.ids); g_look.remember(a.ids); } finish_slot(0); }
                     admit_pending();
                 } else {
                     // True parallel batched decode (B = 2..max_batch): 1 token per active agent simultaneously!
