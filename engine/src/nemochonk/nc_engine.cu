@@ -124,6 +124,7 @@ struct Engine {
     std::vector<Layer> L;                   // 40 blocks, then the MTP block
     int n_moe = 0, n_att = 0, n_gdp = 0;
     Mat head, mtp_in, draft_head; int draft_v = 262144;
+    std::vector<int> vocab_perm;   // optional NC_DRAFT_MAP permutation: compact head row -> real Tekken vocab ID (0 extra VRAM!)
     float *mtp_ne = nullptr, *mtp_nh = nullptr;
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
@@ -273,9 +274,40 @@ struct Engine {
             const auto a = pk.bf16("output.weight");
             const Entry& x = pk.at("output.weight");
             head.B = env_int("NC_HEAD2_B", 4); head.r = (int) x.r; head.c = (int) x.c;
+            // Optional NC_DRAFT_MAP: permute head rows so priority language/code tokens sit at [0..map_n) (0 extra VRAM!)
+            int map_n = 0;
+            if (const char* dm = getenv("NC_DRAFT_MAP"); dm && *dm) {
+                FILE* mf = fopen(dm, "rb");
+                if (mf) {
+                    fseek(mf, 0, SEEK_END);
+                    const long fsz = ftell(mf);
+                    fseek(mf, 0, SEEK_SET);
+                    const int n_ids = (int) (fsz / 4);
+                    if (n_ids >= 8192 && n_ids <= head.r && (n_ids % 8192) == 0) {
+                        std::vector<int> prio((size_t) n_ids);
+                        if (fread(prio.data(), 4, (size_t) n_ids, mf) == (size_t) n_ids) {
+                            std::vector<uint8_t> seen((size_t) head.r, 0);
+                            vocab_perm.clear();
+                            vocab_perm.reserve((size_t) head.r);
+                            for (int id : prio) if (id >= 0 && id < head.r && !seen[(size_t) id]) { seen[(size_t) id] = 1; vocab_perm.push_back(id); }
+                            map_n = ((int) vocab_perm.size() / 8192) * 8192;
+                            for (int id = 0; id < head.r; ++id) if (!seen[(size_t) id]) vocab_perm.push_back(id);
+                            fprintf(stderr, "draft map: %s (%d priority tokens packed into head[0..%d), 0 extra VRAM)\n", dm, map_n, map_n);
+                        }
+                    }
+                    fclose(mf);
+                }
+            }
             const size_t b = mat_bytes(head.B, head.r, head.c);
             std::vector<uint32_t> q(b / 4);
-            quantize_bf16(a.data(), head.r, head.c, head.B, q.data(), 12);
+            if (!vocab_perm.empty()) {
+                std::vector<uint16_t> ap((size_t) head.r * head.c);
+                for (int r = 0; r < head.r; ++r)
+                    memcpy(ap.data() + (size_t) r * head.c, a.data() + (size_t) vocab_perm[(size_t) r] * head.c, (size_t) head.c * 2);
+                quantize_bf16(ap.data(), head.r, head.c, head.B, q.data(), 12);
+            } else {
+                quantize_bf16(a.data(), head.r, head.c, head.B, q.data(), 12);
+            }
             head.w = dev<uint32_t>(b / 4, false);
             CK(cudaMemcpy(head.w, q.data(), b, cudaMemcpyHostToDevice));
             dense_bytes += b;
@@ -298,8 +330,13 @@ struct Engine {
             head2_margin = (float) env_int("NC_HEAD2_MARGIN", 250) / 100.f;
             fprintf(stderr, "head: %d bits on the card, exact logits of the candidates (margin %.2f) from an int8 copy on the host\n", head.B, head2_margin);
         }
-        // the MTP draft's own head: the first NC_DRAFT_VOCAB tokens (tekken numbers them by rank), NC_B_DRAFT bits
-        draft_v = env_int("NC_DRAFT_VOCAB", 65536);
+        // the MTP draft's own head: the first NC_DRAFT_VOCAB tokens (or NC_DRAFT_MAP priority rows), NC_B_DRAFT bits
+        draft_v = env_int("NC_DRAFT_VOCAB", !vocab_perm.empty() ? 81920 : 65536);
+        if (!vocab_perm.empty() && !getenv("NC_DRAFT_VOCAB")) {
+            // Default draft_v to the exact map size when NC_DRAFT_MAP is provided without explicit NC_DRAFT_VOCAB
+            FILE* mf = fopen(getenv("NC_DRAFT_MAP"), "rb");
+            if (mf) { fseek(mf, 0, SEEK_END); int mn = (int) (ftell(mf) / 4); fclose(mf); if (mn >= 8192 && (mn % 8192) == 0) draft_v = mn; }
+        }
         // NC_DRAFT_SHARE (with NC_HEAD2): the draft head is the first draft_v rows of the card's approximate head
         if (head2 && env_int("NC_DRAFT_SHARE", 1)) { draft_head = head; draft_head.r = std::min(draft_v, head.r); }
         else draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); mtp_in = mat({"mtp_linear.weight"}, Ba);
@@ -1318,6 +1355,13 @@ struct Engine {
         launch(100 + T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
+        if (!vocab_perm.empty() && !nohead) {
+            const int rows = T > kHeadRows ? 1 : T;
+            for (int r = 0; r < rows; ++r) {
+                const int n = std::min(HCd->n[r], kCand);
+                for (int i = 0; i < n; ++i) HCd->id[r][i] = vocab_perm[(size_t) HCd->id[r][i]];
+            }
+        }
         t_mtp += ms_since(m0);
     }
     /// Chains a 2nd speculative MTP draft from row `from_row` of the previous mtp_step's output `hid` + `draft_tok`.
@@ -1326,9 +1370,19 @@ struct Engine {
         mtp_step(&draft_tok, 1);
     }
     bool draft_last = false;   // the last head was the MTP draft head (its best stays the card's)
-    int best_of(int t) const { return head2 && !draft_last ? hbest2[t - head_off] : (int) (0xffffffffu - (uint32_t) hbest[t - head_off]); }
+    int best_of(int t) const {
+        if (head2 && !draft_last) return hbest2[t - head_off];
+        const int idx = (int) (0xffffffffu - (uint32_t) hbest[t - head_off]);
+        return vocab_perm.empty() ? idx : vocab_perm[(size_t) idx];
+    }
     /// NC_HEAD2: the candidates' exact logits (int8 rows x the head's input), into HC; the exact best per row
     void exact_head(int rows) {
+        if (!vocab_perm.empty()) {
+            for (int r = 0; r < rows; ++r) {
+                const int n = std::min(HC->n[r], kCand);
+                for (int i = 0; i < n; ++i) HC->id[r][i] = vocab_perm[(size_t) HC->id[r][i]];
+            }
+        }
         cpu->exact_head(hhid, hhead, hhead_s, rows, kDim, kCand, HC->n, &HC->id[0][0], &HC->lg[0][0], hbest2);
         static const bool chk = env_int("NC_HEAD2_CHECK", 0) != 0;   // test: the best over the whole vocabulary
         if (chk) {
