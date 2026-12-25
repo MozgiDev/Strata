@@ -764,12 +764,17 @@ struct Engine {
                     k_exp2m<8><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, att_exp, acc, zt, l.mi * kExperts, grp_n, grp_e);
                 }
             } else if (ev == 4) {
+                static const int e2p = env_int("NC_E2P", 4);
                 if (T <= 2) {
                     k_exp1q<2><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, nullptr, nullptr, nullptr, nullptr, rt_q, rt_d);
-                    k_exp2q<2><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                    if (e2p == 16) k_exp2q<2, 16><<<T * kTopK * 3 * 16, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                    else if (e2p == 8) k_exp2q<2, 8><<<T * kTopK * 3 * 8, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                    else k_exp2q<2, 4><<<T * kTopK * 3 * 4, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
                 } else if (T <= 4) {
                     k_exp1q<4><<<T * kTopK * 16, 256, 0, st>>>(pool, ent_slot, rt, hq, hd, zt, l.mi * kExperts, nullptr, nullptr, nullptr, nullptr, rt_q, rt_d);
-                    k_exp2q<4><<<T * kTopK * 3 * kE2Parts, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                    if (e2p == 16) k_exp2q<4, 16><<<T * kTopK * 3 * 16, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                    else if (e2p == 8) k_exp2q<4, 8><<<T * kTopK * 3 * 8, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
+                    else k_exp2q<4, 4><<<T * kTopK * 3 * 4, 256, 0, st>>>(pool, ent_slot, ent_w, hq, hd, acc, zt, l.mi * kExperts);
                 } else if (env_int("NC_EXPGEMM", 1) != 0) {   // long windows: 2D register-tiled double-buffered dp4a GEMM (rt_q/rt_d already quantized in k_route)
                     const int ne = T * kTopK, max_g = std::min(ne, kExperts + ne / 32);
                     k_groups<32><<<1, 1024, 0, st>>>(ent_slot, ne, grp_n, grp_e, grp_ord, grp_rk, grp_slot, grp_cnt);

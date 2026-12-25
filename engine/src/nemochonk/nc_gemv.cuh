@@ -180,13 +180,13 @@ __device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, cons
 #pragma unroll
     for (int t = 0; t < T; ++t) y[t] = 0.f;
     for (int sb = 0; sb < nsb; ++sb) {
-        const uint32_t s2 = w[0];
+        const uint32_t s2 = __ldg(w);
         w += 32;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             uint32_t q[B + 1];
 #pragma unroll
-            for (int i = 0; i < B; ++i) q[i] = w[32 * i];
+            for (int i = 0; i < B; ++i) q[i] = __ldg(w + 32 * i);
             q[B] = 0;
             w += 32 * B;
             const float s = __half2float(__ushort_as_half((unsigned short) (h ? s2 >> 16 : s2 & 0xffff)));
@@ -1020,7 +1020,8 @@ inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, in
         if constexpr (B <= 8) {
             const bool want = gvq == 2
                 || (gvq == 1 && T >= 4 && cols <= 4096)
-                || (gvq == 3 && ((B == 8 && T >= 2 && cols <= 12288) || (T >= 4 && cols <= 4096)));
+                || (gvq == 3 && ((B == 8 && T >= 2 && cols <= 12288) || (T >= 4 && cols <= 4096)))
+                || (gvq == 4 && ((B == 8 && cols <= 12288) || (T >= 4 && cols <= 4096)));
             const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
             if (want && xbytes <= 49152) { gemv2q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
             if (want && gvq3) { gemv3q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
