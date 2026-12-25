@@ -234,8 +234,10 @@ __device__ __forceinline__ void gemv_rows_q(const uint32_t* __restrict__ w, cons
     for (int t = 0; t < T; ++t) y[t] *= 1.f / kScaleMul;
 }
 /// Quantized-x decode GEMV (B <= 8): stages x as int8 + per-32-col scale in shared memory, uses dp4a for inner products.
-template <int B, int T, int ACT, int KS>
-__global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb) {
+/// When PRE is true, reads pre-quantized gx/gd from global scratch (quantized once by k_qx) via 128-bit int4 loads.
+template <int B, int T, int ACT, int KS, bool PRE = false>
+__global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restrict__ W, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int rows, int nsb,
+                                                       const int8_t* __restrict__ gx = nullptr, const float* __restrict__ gd = nullptr) {
     extern __shared__ int smem[];
     x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
@@ -243,18 +245,25 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
     const int n = nsb * 64, nb = nsb * 2, ldq = n / 4;
     int* xq = smem;
     float* xd = (float*) (xq + T * ldq);
-    // Quantize T * n floats (T * nb blocks of 32): 8 threads per block of 32 (4 floats each)
-    for (int w = tid; w < T * ldq; w += kGvThreads) {
-        const int t = w / ldq, c = w - t * ldq;
-        const float4 v = *(const float4*) (x + (size_t) t * ldx + c * 4);
-        float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-        const float inv = m > 0.f ? 127.f / m : 0.f;
-        const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), d = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
-        xq[w] = (a & 0xff) | ((b & 0xff) << 8) | ((d & 0xff) << 16) | ((e & 0xff) << 24);
-        if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
+    if constexpr (PRE) {
+        const int4* g4 = (const int4*) gx;
+        int4* s4 = (int4*) xq;
+        for (int i = tid; i < T * (ldq / 4); i += kGvThreads) s4[i] = __ldg(g4 + i);
+        for (int i = tid; i < T * nb; i += kGvThreads) xd[i] = __ldg(gd + i);
+    } else {
+        // Quantize T * n floats (T * nb blocks of 32): 8 threads per block of 32 (4 floats each)
+        for (int w = tid; w < T * ldq; w += kGvThreads) {
+            const int t = w / ldq, c = w - t * ldq;
+            const float4 v = *(const float4*) (x + (size_t) t * ldx + c * 4);
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), d = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
+            xq[w] = (a & 0xff) | ((b & 0xff) << 8) | ((d & 0xff) << 16) | ((e & 0xff) << 24);
+            if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
+        }
     }
     __syncthreads();
     const int sb0 = nsb * k / KS, sb1 = nsb * (k + 1) / KS;
@@ -283,8 +292,9 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
 #pragma unroll
         for (int t = 0; t < T; ++t) y[t * ldy + row] = ACT == kActReluSq ? crelu2(a[t]) : a[t];
 }
-template <int B, int T, int ACT>
-inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st) {
+template <int B, int T, int ACT, bool PRE = false>
+inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, int ldy, int rows, int cols, int nc, cudaStream_t st,
+                          const int8_t* gx = nullptr, const float* gd = nullptr) {
     const int groups = (rows + 31) / 32;
     static const int target_warps = getenv("NC_GVQ_WARPS") ? atoi(getenv("NC_GVQ_WARPS")) : 768;
     int ks = 1;
@@ -293,10 +303,10 @@ inline void gemv2q_launch(const uint32_t* W, const float* x, int ldx, float* y, 
     const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
     const size_t red = (size_t) 8 * T * 32 * 4, sh = std::max(xbytes, ks > 1 ? red : (size_t) 0);
     switch (ks) {
-        case 1: k_gemv2q<B, T, ACT, 1><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        case 2: k_gemv2q<B, T, ACT, 2><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        case 4: k_gemv2q<B, T, ACT, 4><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
-        default: k_gemv2q<B, T, ACT, 8><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64); break;
+        case 1: k_gemv2q<B, T, ACT, 1, PRE><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64, gx, gd); break;
+        case 2: k_gemv2q<B, T, ACT, 2, PRE><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64, gx, gd); break;
+        case 4: k_gemv2q<B, T, ACT, 4, PRE><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64, gx, gd); break;
+        default: k_gemv2q<B, T, ACT, 8, PRE><<<dim3(blocks, nc), kGvThreads, sh, st>>>(W, x, ldx, y, ldy, rows, cols / 64, gx, gd); break;
     }
 }
 /// Version 3q: chunked int8-x dp4a GEMV for x too large for 48 KB shared memory (e.g. shared/dense w2 at T=4/8/16,
@@ -1023,7 +1033,18 @@ inline void gemv_launch(const uint32_t* W, const float* x, int ldx, float* y, in
                 || (gvq == 3 && ((B == 8 && T >= 2 && cols <= 12288) || (T >= 4 && cols <= 4096)))
                 || (gvq == 4 && ((B == 8 && cols <= 12288) || (T >= 4 && cols <= 4096)));
             const size_t xbytes = (size_t) T * (cols + (cols / 32) * 4);
-            if (want && xbytes <= 49152) { gemv2q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
+            if (want && xbytes <= 49152) {
+                static const bool gvq_pre = getenv("NC_GVQ_PRE") ? atoi(getenv("NC_GVQ_PRE")) != 0 : false;
+                Gemm8Scratch& sc = gemm8_scratch();
+                if (gvq_pre && nc == 1 && rows >= 2048 && sc.q && (size_t) T * cols <= sc.cap) {
+                    const int nw = T * (cols / 32);
+                    k_qx<<<(nw + 7) / 8, 256, 0, st>>>(x, ldx, cols, sc.q, sc.d, T);
+                    gemv2q_launch<B, T, ACT, true>(W, x, ldx, y, ldy, rows, cols, nc, st, sc.q, sc.d);
+                } else {
+                    gemv2q_launch<B, T, ACT, false>(W, x, ldx, y, ldy, rows, cols, nc, st);
+                }
+                return;
+            }
             if (want && gvq3) { gemv3q_launch<B, T, ACT>(W, x, ldx, y, ldy, rows, cols, nc, st); return; }
         }
         static const bool v3 = !getenv("NC_GV3_OFF");

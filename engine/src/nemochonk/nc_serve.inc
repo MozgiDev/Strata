@@ -734,8 +734,14 @@ int serve(Engine& E, int win) {
                     if (rq.qd.empty()) { const int b = E.best_of(t); rq.qd.push_back({b, 1.0}); return b; }
                     return draw(rq.qd, rq.rng);
                 };
+                bool retry_snapped = false;
                 for (size_t i = (size_t) keep; i < ids.size();) {
-                    const int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
+                    int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
+                    // For long solo prompts (>= 1024 tokens), split the final token so `sn` captures ids[0..N-1):
+                    // retrying / regenerating the exact same prompt then reuses 99.99% of KV+GDP in ~2 ms!
+                    if (solo && !retry_snapped && ids.size() >= 1024 && i + (size_t) T == ids.size() && T > 1) {
+                        T -= 1;
+                    }
                     const bool last = i + (size_t) T == ids.size();
                     E.nohead = !last; E.commit = true;
                     E.step(ids.data() + i, T);
@@ -752,6 +758,11 @@ int serve(Engine& E, int win) {
                     }
                     E.nohead = false;
                     E.pos += T; i += (size_t) T;
+                    if (solo && !retry_snapped && ids.size() >= 1024 && i + 1 == ids.size()) {
+                        std::vector<int> pre(key_ids.begin(), key_ids.begin() + (ptrdiff_t) i);
+                        snap_take(E, sn, pre);
+                        retry_snapped = true;
+                    }
                     if (!last) { printf("BPP %d %zu %zu\n", rid, i, ids.size()); fflush(stdout); }
                 }
                 E.img_at = nullptr; E.img_at_n = 0; E.img_emb = nullptr;
@@ -760,7 +771,7 @@ int serve(Engine& E, int win) {
                 r.mtp_valid = solo;
                 r.pos = E.pos; r.spos = E.spos;
                 r.ids = key_ids;
-                if (solo) snap_take(E, sn, key_ids);
+                if (solo && !retry_snapped) snap_take(E, sn, key_ids);
                 r.t_gen0 = Clock::now();
                 // Place into active[0]
                 if (solo) active.push_back(std::move(r));
