@@ -192,12 +192,20 @@ class Reply:
         self.calls: list[list[int]] = []
 
     def _flush(self, final=False) -> str:
-        s = self.tk.decode(self.seg) if self.seg else ""
+        if not self.seg:
+            return ""
+        s = self.tk.decode(self.seg)
+        incomplete = False
         if not final:
-            while s.endswith("�"):   # an unfinished UTF-8 sequence: wait for its last bytes
+            while s.endswith("\ufffd"):   # an unfinished UTF-8 sequence: wait for its last bytes
                 s = s[:-1]
+                incomplete = True
         out = s[self.sent:]
-        self.sent = len(s)
+        if not incomplete or final:
+            self.seg.clear()
+            self.sent = 0
+        else:
+            self.sent = len(s)
         return out
 
     def feed(self, t: int) -> tuple[str, str]:
@@ -448,11 +456,15 @@ class Service:
         temp = req.get("temperature")
         # Mistral's advice for this model: temperature 1.0, top_p 1.0, min_p 0.005
         minp = req.get("min_p")
-        samp = {"temperature": float(self.cfg.get("temperature", 1.0)) if temp is None else float(temp), "top_p": req.get("top_p"),
-                "top_k": req.get("top_k"), "min_p": float(self.cfg.get("min_p", 0.005)) if minp is None else float(minp), "seed": req.get("seed")}
+        top_p = float(req["top_p"]) if req.get("top_p") is not None else None
+        top_k = int(req["top_k"]) if req.get("top_k") is not None else None
+        seed = int(req["seed"]) if req.get("seed") is not None else None
+        samp = {"temperature": float(self.cfg.get("temperature", 1.0)) if temp is None else float(temp), "top_p": top_p,
+                "top_k": top_k, "min_p": float(self.cfg.get("min_p", 0.005)) if minp is None else float(minp), "seed": seed}
         rep = Reply(self.tk)
         stops = req.get("stop") or []
         stops = [stops] if isinstance(stops, str) else list(stops)
+        max_stop = max((len(s) for s in stops if s), default=0)
         state = {"stop": False}
 
         live = self.live
@@ -488,8 +500,10 @@ class Service:
             kind, d = rep.feed(t)
             if d:
                 emit(kind, d)
-            if stops and any(s and s in rep.text for s in stops):
-                state["stop"] = True
+            if stops and max_stop > 0:
+                tail = rep.text[-(max_stop + len(d) + 4):]
+                if any(s and s in tail for s in stops):
+                    state["stop"] = True
             if abort_check and (gen["n"] & 15) == 0 and abort_check():
                 state["stop"] = True
 
@@ -624,8 +638,9 @@ def make_handler(svc: Service):
             rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
             stream = bool(req.get("stream"))
 
-            def finish_of(rep, done):
-                return "tool_calls" if rep.calls else ("length" if done["finish"] == "length" else "stop")
+            def finish_of(rep, done, calls=None):
+                has_calls = bool(calls) if calls is not None else bool(rep.tool_calls())
+                return "tool_calls" if has_calls else ("length" if done["finish"] == "length" else "stop")
 
             def usage_of(done):
                 return {"prompt_tokens": done["prompt"], "completion_tokens": done["produced"], "total_tokens": done["prompt"] + done["produced"]}

@@ -821,7 +821,11 @@ int serve(Engine& E, int win) {
                     static const int look_max = std::max(3, std::min(15, env_int("NC_LOOK_MAX", 15)));
                     ActiveReq& a = active[0];
                     const bool can_mtp = use_mtp && a.mtp_valid;
-                    if (a.pos + 17 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
+                    if (a.pos + 2 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
+                    if (a.pos + 17 >= a.cap) {
+                        a.cap = align_cap(a.pos + 4096);
+                        a.bottom = kv_pool_top - (size_t) a.cap * (size_t) E.kv_tok;
+                    }
                     E.pos = a.pos; E.spos = a.spos;
                     E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
 
@@ -850,7 +854,7 @@ int serve(Engine& E, int win) {
                     };
                     auto emit_b1 = [&](int tk_out) -> bool {
                         if (tk_out == kEos) { a.fin = "stop"; return false; }
-                        printf("BT %d %d\n", a.rid, tk_out); fflush(stdout);
+                        printf("BT %d %d\n", a.rid, tk_out);
                         ++a.produced; a.ids.push_back(tk_out);
                         if (a.produced >= a.max_new) { a.fin = "length"; return false; }
                         if (in.take_bstop(a.rid)) { a.fin = "stop"; return false; }
@@ -886,7 +890,8 @@ int serve(Engine& E, int win) {
                     int lk = 0;
                     if (use_look) {
                         if (!a.look_init) { g_look.init(a.ids, a.keep); a.look_init = true; }
-                        const int room = std::min(look_max, std::max(0, a.max_new - a.produced - 1));
+                        const int ctx_room = std::max(0, E.ctx - a.pos - 2);
+                        const int room = std::min({look_max, ctx_room, std::max(0, a.max_new - a.produced - 1)});
                         if (room >= 3) lk = g_look.propose(a.ids, room, lbuf);
                     }
                     if (lk >= 3) {
@@ -915,6 +920,7 @@ int serve(Engine& E, int win) {
                         // Check if suffix cursor still has a continuation; if so, skip mtp_step (~0.01 ms kvzero), else prime MTP!
                         bool alive = true;
                         for (int i = 0; i < n_out && alive; ++i) alive = emit_b1(out_toks[i]);
+                        fflush(stdout);
                         int next_lk = 0;
                         if (alive && use_look && a.max_new - a.produced > 3) {
                             int tmp_l[16];
@@ -936,7 +942,8 @@ int serve(Engine& E, int win) {
                         continue;
                     }
 
-                    const int T = can_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? (mtp_k >= 3 && a.d3 >= 0 ? 4 : 3) : 2) : 1;
+                    const int max_t = std::max(1, std::min(4, E.ctx - a.pos - 1));
+                    const int T = std::min(max_t, can_mtp && a.d >= 0 ? (mtp_k >= 2 && a.d2 >= 0 ? (mtp_k >= 3 && a.d3 >= 0 ? 4 : 3) : 2) : 1);
                     const int tk[4] = {a.nx, a.d, a.d2, a.d3};
                     E.step(tk, T);
                     int s0 = 0; bool acc0 = false;
@@ -992,6 +999,7 @@ int serve(Engine& E, int win) {
                         alive = emit_b1(s0);
                         if (alive) maybe_chain_drafts(0);
                     }
+                    fflush(stdout);
                     if (!alive) { if (use_look) { g_look.sync(a.ids); g_look.remember(a.ids); } finish_slot(0); }
                     admit_pending();
                 } else {
@@ -1007,7 +1015,22 @@ int serve(Engine& E, int win) {
                             need_repack = true;
                         }
                     }
-                    if (need_repack && pool_bytes_needed(caps) <= pool_limit_bytes) repack_slots(caps);
+                    if (need_repack) {
+                        if (pool_bytes_needed(caps) <= pool_limit_bytes) {
+                            repack_slots(caps);
+                        } else {
+                            // Never step a slot past its reserved KV cap: finish overflowing slot(s) cleanly first
+                            bool evicted = false;
+                            for (size_t i = active.size(); i-- > 0;) {
+                                if (active[i].pos + 2 >= active[i].cap) {
+                                    active[i].fin = "length";
+                                    finish_slot(i);
+                                    evicted = true;
+                                }
+                            }
+                            if (evicted) { admit_pending(); continue; }
+                        }
+                    }
                     Engine::BatchSlot bs[Engine::kMaxBatch];
                     int tok[Engine::kMaxBatch];
                     float min_lthr = 0.f;
