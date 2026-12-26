@@ -990,10 +990,11 @@ struct Engine {
         if (trace && mi < 28)
             for (int t = 0; t < T; ++t) { int16_t v[kTopK]; for (int k = 0; k < kTopK; ++k) { const int e = H.id[t][k]; v[k] = (int16_t) (e < 0 ? -1 - e : e); } fwrite(v, 2, kTopK, trace); }
         static const bool nocpu = env_int("NC_NOCPU", 0) != 0;   // timing test only: the host's share is left out
-        if (!nocpu) cpu->run(&H.lat[0][0], T, j, n, &HI[mi].y[0][0]);
+        if (!nocpu) cpu->run_q(H.a1, T, j, n, &HI[mi].y[0][0]);
         if (getenv("NC_TRACE") && n_steps == 0 && mi < 2) {
-            double sy = 0, sl = 0; for (int i = 0; i < kLat; ++i) sy += std::fabs(HI[mi].y[0][i]), sl += std::fabs(H.lat[0][i]);
-            fprintf(stderr, "layer %d: %d jobs, |lat| %.3f |y| %.3f ids %d %d %d w %.3f\n", mi, n, sl, sy, H.id[0][0], H.id[0][1], H.id[0][2], H.w[0][0]);
+            double sy = 0, sl = 0; for (int i = 0; i < kLat; ++i) sy += std::fabs(HI[mi].y[0][i]);
+            for (int b = 0; b < kLat / 32; ++b) sl += std::fabs(H.a1[0].s[b]);
+            fprintf(stderr, "layer %d: %d jobs, |s| %.3f |y| %.3f ids %d %d %d w %.3f\n", mi, n, sl, sy, H.id[0][0], H.id[0][1], H.id[0][2], H.w[0][0]);
         }
         _mm_sfence(); HI[mi].seq = seq; _mm_sfence();
         if (tl_on) tl_host.push_back({1, Clock::now()});

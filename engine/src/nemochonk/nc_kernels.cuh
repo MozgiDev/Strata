@@ -23,7 +23,7 @@ constexpr int kHeadRows = 16;   // rows with logits (a larger window gets the he
 
 /// What a MoE layer tells the host (mapped memory, written by the GPU), and the host's answer.
 struct HostOut {
-    float lat[kMaxT][kLat];
+    Act1 a1[kMaxT];
     float w[kMaxT][kTopK];
     int32_t id[kMaxT][kTopK];      // expert, or -1 - expert when it is in VRAM
     volatile uint32_t seq[kMaxT];
@@ -1747,8 +1747,9 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
             }
         }
     } else {
-        // Vectorized float4 PCIe writes + fused int8 quantization into rt_q/rt_d (zero extra global reads, eliminates k_quant_rt & 16x quant_x8 in k_exp1q!)
-        float4* h4 = (float4*) H->lat[t];
+        // Fused int8 quantization once on GPU -> written directly as Act1 (960 B/tok vs 3072 B FP32: 3.2x less PCIe, zero CPU quant<kLat>!)
+        // and to rt_q/rt_d for VRAM experts (eliminates k_quant_rt & 16x quant_x8 in k_exp1q).
+        int* hq4 = (int*) H->a1[t].q;
         const float4* r4 = (const float4*) (r + 512);
         float4* a4 = (float4*) (acc + t * kLat);
         const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1758,17 +1759,26 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
         for (int pass = 0; pass < 2; ++pass) {
             const int i = (id - 32) + pass * 96;
             const float4 v = r4[i];
-            h4[i] = v;
             a4[i] = z4;
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), c = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
+            const int q4 = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((e & 0xff) << 24);
+            hq4[i] = q4;
             if (rq) {
-                float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-                const float inv = m > 0.f ? 127.f / m : 0.f;
-                const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), c = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
-                rq[i] = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((e & 0xff) << 24);
+                rq[i] = q4;
                 if ((i & 7) == 0) rd[i >> 3] = m * (1.f / 127.f);
+            }
+            int sq = a + b + c + e;
+            sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+            sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+            sq += __shfl_xor_sync(0xffffffffu, sq, 4);
+            if ((i & 7) == 0) {
+                H->a1[t].s[i >> 3] = m * (0.5f / 127.f);
+                H->a1[t].c[i >> 3] = 12 * sq;
             }
         }
     }

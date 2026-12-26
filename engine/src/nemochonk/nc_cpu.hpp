@@ -22,6 +22,15 @@ static_assert(6 * 128 * kW2ColBlk == kRec / 2);
 /// tmp must hold kRec / 2 bytes.
 void transpose_w2(uint8_t* w2, uint8_t* tmp);
 
+/// Quantized activation block (32-col groups): int8 codes, half-scales (0.5 * absmax / 127), and 12 * block_sum offset.
+template <int N> struct alignas(64) Act {
+    alignas(64) int8_t q[N];
+    alignas(64) float s[N / 32];
+    alignas(64) int32_t c[N / 32];
+};
+using Act1 = Act<kLat>;
+static_assert(sizeof(Act1) == 1024);
+
 /// One expert and the tokens of the window routed to it.
 struct CpuJob {
     const uint8_t* rec = nullptr;
@@ -37,6 +46,8 @@ public:
     ~CpuPool();
     /// out[t][768] = sum over the jobs of w * expert(x[t]).  x: [T][768].
     void run(const float* x, int T, const CpuJob* jobs, int n, float* out);
+    /// Same as run(), taking GPU-prequantized Act1[T] directly (zero CPU quant<kLat>, 3x less PCIe traffic).
+    void run_q(const Act1* a1, int T, const CpuJob* jobs, int n, float* out);
     /// Reads n expert records so that they sit in the caches, all workers sharing the work; it stops early once
     /// *stop == stop_val.  For the experts of the next layer while the card is still busy.
     void prefetch(const uint8_t* const* recs, int n, const volatile uint32_t* stop, uint32_t stop_val);

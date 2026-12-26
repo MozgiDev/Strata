@@ -344,13 +344,6 @@ void down_slice_vnni_large(const uint8_t* __restrict base, const Act2U8* __restr
     }
 }
 
-/// An activation quantized per block of 32 columns: int8 values, the block's scale / 2 and 12 * its sum.
-template <int N> struct Act {
-    alignas(64) int8_t q[N];
-    alignas(64) float s[N / 32];
-    alignas(64) int32_t c[N / 32];
-};
-using Act1 = Act<kLat>;
 using Act2 = Act<kHid>;
 
 template <int N> void quant(const float* x, Act<N>& a) {
@@ -494,6 +487,7 @@ struct CpuPool::Impl {
     std::vector<Worker> w;
     std::unique_ptr<Slot[]> slot;
     std::unique_ptr<Act1[]> a1;
+    const Act1* a1_ptr = nullptr;
     const CpuJob* jobs = nullptr;
     int n = 0, T = 0, total = 0;
     static constexpr int kPfBytes = 65536, kPfChunks = (int) (kRec / kPfBytes);
@@ -543,7 +537,7 @@ struct CpuPool::Impl {
     /// tokens t0 .. t0 + NT - 1 of job j on row-group pair (g, g + 1): fused crelu2 + int8 quant directly into S.a2
     template <int NT, bool PF, bool CONTIG> void up_pair(const CpuJob& J, Slot& S, const Act1* la, int t0, int g) {
         const Act1* a[NT];
-        if constexpr (!CONTIG) for (int t = 0; t < NT; ++t) a[t] = &a1[J.tok[t0 + t]];
+        if constexpr (!CONTIG) for (int t = 0; t < NT; ++t) a[t] = &a1_ptr[J.tok[t0 + t]];
         __m512 h0[NT];
         row_group<NT, kLat / 32, PF, false, CONTIG>(J.rec, J.rec + kW1Codes, la, a, g,
             [&](int t, __m512 y) { h0[t] = crelu2(y); });
@@ -554,7 +548,7 @@ struct CpuPool::Impl {
     /// w2_col mode: fused crelu2 + uint8 (0..255) quantization + non-zero bitmask directly into S.a2u.
     template <int NT, bool PF, bool CONTIG> void up_pair_col(const CpuJob& J, Slot& S, const Act1* la, int t0, int g) {
         const Act1* a[NT];
-        if constexpr (!CONTIG) for (int t = 0; t < NT; ++t) a[t] = &a1[J.tok[t0 + t]];
+        if constexpr (!CONTIG) for (int t = 0; t < NT; ++t) a[t] = &a1_ptr[J.tok[t0 + t]];
         __m512 h0[NT];
         row_group<NT, kLat / 32, PF, false, CONTIG>(J.rec, J.rec + kW1Codes, la, a, g,
             [&](int t, __m512 y) { h0[t] = crelu2(y); });
@@ -910,29 +904,14 @@ void CpuPool::prefetch(const uint8_t* const* recs, int n, const volatile uint32_
     P.mode = 0;
 }
 
-void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) {
+void CpuPool::run_q(const Act1* a1_in, int T, const CpuJob* jobs, int n, float* out) {
     Impl& P = *p_;
     if (n <= 0) { memset(out, 0, sizeof(float) * (size_t) T * kLat); return; }
-    if (T >= 32 && P.w.size() > 1) {
-        P.mode = 3; P.x_in = x; P.T = T; P.total = (int) P.w.size();
-        P.done.store(0, std::memory_order_relaxed);
-        ++P.epoch;
-        if (!P.hot.load(std::memory_order_relaxed)) {
-            { std::lock_guard<std::mutex> lk(P.mu); P.head.store((uint64_t) P.epoch << 32, std::memory_order_release); }
-            P.cv.notify_all();
-        } else {
-            P.head.store((uint64_t) P.epoch << 32, std::memory_order_release);
-        }
-        P.drain(P.epoch, P.w[0]);
-        while (P.done.load(std::memory_order_acquire) != P.total) _mm_pause();
-        P.mode = 0;
-    } else {
-        for (int t = 0; t < T; ++t) quant<kLat>(x + (size_t) t * kLat, P.a1[t]);
-    }
+    P.a1_ptr = a1_in;
     for (int j = 0, off = 0; j < n; ++j) {
         if (jobs[j].nt >= 3) {
             Act1* dst = P.lapool + off;
-            for (int t = 0; t < jobs[j].nt; ++t) dst[t] = P.a1[jobs[j].tok[t]];
+            for (int t = 0; t < jobs[j].nt; ++t) dst[t] = a1_in[jobs[j].tok[t]];
             P.slot[j].la = dst;
         }
         if (P.w2_col) {
@@ -980,6 +959,28 @@ void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) 
                 _mm512_storeu_ps(out + (size_t) t * kLat + i, s);
             }
     }
+}
+
+void CpuPool::run(const float* x, int T, const CpuJob* jobs, int n, float* out) {
+    Impl& P = *p_;
+    if (n <= 0) { memset(out, 0, sizeof(float) * (size_t) T * kLat); return; }
+    if (T >= 32 && P.w.size() > 1) {
+        P.mode = 3; P.x_in = x; P.T = T; P.total = (int) P.w.size();
+        P.done.store(0, std::memory_order_relaxed);
+        ++P.epoch;
+        if (!P.hot.load(std::memory_order_relaxed)) {
+            { std::lock_guard<std::mutex> lk(P.mu); P.head.store((uint64_t) P.epoch << 32, std::memory_order_release); }
+            P.cv.notify_all();
+        } else {
+            P.head.store((uint64_t) P.epoch << 32, std::memory_order_release);
+        }
+        P.drain(P.epoch, P.w[0]);
+        while (P.done.load(std::memory_order_acquire) != P.total) _mm_pause();
+        P.mode = 0;
+    } else {
+        for (int t = 0; t < T; ++t) quant<kLat>(x + (size_t) t * kLat, P.a1[t]);
+    }
+    run_q(P.a1.get(), T, jobs, n, out);
 }
 
 }  // namespace nemochonk

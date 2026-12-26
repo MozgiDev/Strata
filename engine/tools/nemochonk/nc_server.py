@@ -431,7 +431,7 @@ class Service:
         f.close()
         return f.name
 
-    def run(self, req: dict, emit):
+    def run(self, req: dict, emit, abort_check=None):
         """emit(kind, delta) for 'text' / 'reasoning'; returns (reply, done fields)."""
         enc = self.tok.encode_chat_completion(build_request(req, self.effort))
         if enc.images:
@@ -489,6 +489,8 @@ class Service:
             if d:
                 emit(kind, d)
             if stops and any(s and s in rep.text for s in stops):
+                state["stop"] = True
+            if abort_check and (gen["n"] & 15) == 0 and abort_check():
                 state["stop"] = True
 
         with self.live_lock:
@@ -629,8 +631,17 @@ def make_handler(svc: Service):
                 return {"prompt_tokens": done["prompt"], "completion_tokens": done["produced"], "total_tokens": done["prompt"] + done["produced"]}
 
             if not stream:
+                import select, socket
+                def client_gone():
+                    try:
+                        r, _, _ = select.select([self.connection], [], [], 0)
+                        if r and len(self.connection.recv(1, socket.MSG_PEEK)) == 0:
+                            return True
+                    except Exception:
+                        return True
+                    return False
                 try:
-                    rep, done = svc.run(req, lambda k, d: None)
+                    rep, done = svc.run(req, lambda k, d: None, abort_check=client_gone)
                 except ValueError as e:
                     self._json(400, {"error": {"message": str(e)}})
                     return
