@@ -165,7 +165,7 @@ struct Engine {
     uint8_t* pool = nullptr;
     // the keys of the MQA layers (nc_kernels.cuh, c_kvs): kv_elastic puts them at the top of the expert pool, where they
     // take slots only as the conversation grows (kv_taken slots, given back when a new conversation starts)
-    bool kv_elastic = true, kv8 = false; __half* kv = nullptr; long long kv_tok = 0; int kv_taken = 0;
+    bool kv_elastic = true, kv8 = false; __half* kv = nullptr; uint8_t* last_kv_top = nullptr; long long kv_tok = 0; int kv_taken = 0;
     std::vector<int> owner, free_sl;        // owner[slot]: the expert in it (-1: none); free_sl: slots with no expert
     HostOut* HO; HostIn* HI;
     HostPred* HP = nullptr; float* rt2 = nullptr; int pred = 0, pf_n = 0; double t_pf = 0; std::vector<int> moe_block;   // NC_PRED
@@ -472,7 +472,8 @@ struct Engine {
                 fprintf(stderr, "context %d is more than the expert pool can hold beside %d experts: %lld\n", ctx, keep, most);
                 ctx = (int) most;
             }
-            kv = (__half*) (pool + (size_t) slots * kRec - kv_tok);
+            last_kv_top = pool + (size_t) slots * kRec;
+            kv = (__half*) (last_kv_top - kv_tok);
         }
         // c_kvs counts halves (16 bits) or bytes (NC_KV8)
         const long long stride = (kv_elastic ? -kv_tok : kv_tok) / (kv8 ? 1 : 2);
@@ -524,10 +525,28 @@ struct Engine {
         }
         return false;
     }
-    /// The keys of positions [0, n) need ceil(n * kv_tok / kRec) slots at the top of the pool: grow (their experts
+    /// Shifts the solo/prefill KV top downward (e.g. below a pinned shared read-only prefix) or restores it.
+    /// Invalidates solo CUDA graphs only when `top` actually changes (batch_seg_graphs use dynamic BP pointers).
+    void set_kv_top(uint8_t* top) {
+        if (!kv_elastic || top == last_kv_top) return;
+        CK(cudaStreamSynchronize(st));
+        for (auto& kv_g : graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
+        graphs.clear();
+        for (auto& kv_g : seg_graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
+        seg_graphs.clear();
+        last_kv_top = top;
+        kv = (__half*) (top - kv_tok);
+        const long long kv_row = kv8 ? kKv8Row : 1280;
+        for (auto& l : L) if (l.mix == '*') {
+            uint8_t* b = (uint8_t*) kv + (size_t) l.ai * kv_row;
+            l.K = (__half*) b; l.V = (__half*) (b + (kv8 ? 256 : 512)); l.IK = (__half*) (b + (kv8 ? 512 : 1024));
+        }
+    }
+    /// The keys of positions [0, n) need ceil(n * kv_tok / kRec) slots below last_kv_top: grow (their experts
     /// leave the card) or, with trim, shrink (the slots come back empty and the cache fills them).
     bool kv_fit(long long n, bool trim = false) {
-        return pool_fit_bytes((size_t) std::max<long long>(0, n) * (size_t) kv_tok, trim);
+        const size_t base_off = (kv_elastic && last_kv_top) ? (size_t) ((pool + (size_t) slots * kRec) - last_kv_top) : 0;
+        return pool_fit_bytes(base_off + (size_t) std::max<long long>(0, n) * (size_t) kv_tok, trim);
     }
     void load_experts() {
         const size_t n = (size_t) 29 * kExperts * kRec;

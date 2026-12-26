@@ -62,6 +62,54 @@ struct Lines {
         std::lock_guard<std::mutex> g(m);
         return !q.empty() && q.front().rfind("BGEN ", 0) == 0;
     }
+    static int bgen_line_lcp(const std::string& line, const std::vector<int>& ids) {
+        if (line.rfind("BGEN ", 0) != 0 || ids.size() < 2) return 0;
+        const char* p = line.c_str() + 5;
+        auto skip_ws = [&]() { while (*p == ' ' || *p == '\t') ++p; };
+        auto skip_tok = [&]() { skip_ws(); while (*p && *p != ' ' && *p != '\t') ++p; };
+        skip_tok(); // rid
+        skip_tok(); // max_new
+        const char* list = nullptr;
+        while (*p) {
+            skip_ws();
+            if (!*p) break;
+            const char* start = p;
+            bool has_eq = false;
+            while (*p && *p != ' ' && *p != '\t') { if (*p == '=') has_eq = true; ++p; }
+            if (!has_eq) { list = start; break; }
+        }
+        if (!list) return 0;
+        const size_t limit = ids.size() - 1;
+        size_t k = 0;
+        const char* q = list;
+        while (k < limit && *q && *q != ' ' && *q != '\t') {
+            if (*q == ',') { ++q; continue; }
+            int sign = 1;
+            if (*q == '-') { sign = -1; ++q; }
+            int v = 0;
+            bool any = false;
+            while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); ++q; any = true; }
+            if (!any) break;
+            if (sign * v != ids[k]) break;
+            ++k;
+            if (*q == ',') ++q;
+        }
+        return (int) k;
+    }
+    /// Peeks queued BGEN prompts (without popping) and returns the longest shared prefix >= 256 strictly < ids.size().
+    int peek_bgen_lcp(const std::vector<int>& ids, const std::deque<std::string>& deferred) {
+        int best = 0;
+        for (const auto& s : deferred) {
+            const int l = bgen_line_lcp(s, ids);
+            if (l > best) best = l;
+        }
+        std::lock_guard<std::mutex> g(m);
+        for (const auto& s : q) {
+            const int l = bgen_line_lcp(s, ids);
+            if (l > best) best = l;
+        }
+        return best >= 256 ? best : 0;
+    }
     bool try_next(std::string& s) {
         std::lock_guard<std::mutex> g(m);
         if (q.empty()) return false;
@@ -226,7 +274,7 @@ struct SessionCache {
         }
         return best;
     }
-    int restore(Engine& E, int idx, std::vector<int>& seq, bool trim_pool = true) {
+    int restore(Engine& E, int idx, std::vector<int>& seq, bool trim_pool = true, uint8_t* kv_top = nullptr) {
         HostSession& s = items[(size_t) idx];
         s.lru = ++tick;
         const auto a = Clock::now();
@@ -240,7 +288,8 @@ struct SessionCache {
             CK(cudaMemcpy(l.raw, src, bR, cudaMemcpyHostToDevice)); src += bR;
             CK(cudaMemcpy(l.qkv, src, bQ, cudaMemcpyHostToDevice)); src += bQ;
         }
-        uint8_t* kv_dst = E.kv_elastic ? (E.pool + (size_t) E.slots * kRec - s.kv.size()) : (uint8_t*) E.kv;
+        uint8_t* top = kv_top ? kv_top : (E.pool + (size_t) E.slots * kRec);
+        uint8_t* kv_dst = E.kv_elastic ? (top - s.kv.size()) : (uint8_t*) E.kv;
         CK(cudaMemcpy(kv_dst, s.kv.data(), s.kv.size(), cudaMemcpyHostToDevice));
         E.pos = s.pos; E.spos = s.spos;
         seq = s.ids;
@@ -311,6 +360,42 @@ void gdp_to_live(Engine& E, const uint8_t* src_vram) {
         CK(cudaMemcpy(l.qkv, src_vram, Engine::kGdpQ, cudaMemcpyDeviceToDevice)); src_vram += Engine::kGdpQ;
     }
 }
+void gdp_live_to_host(Engine& E, std::vector<uint8_t>& out) {
+    out.resize(SessionCache::gdp_bytes(E));
+    uint8_t* dst = out.data();
+    for (auto& l : E.L) {
+        if (!l.S) continue;
+        CK(cudaMemcpy(dst, l.S, Engine::kGdpS, cudaMemcpyDeviceToHost)); dst += Engine::kGdpS;
+        CK(cudaMemcpy(dst, l.raw, Engine::kGdpR, cudaMemcpyDeviceToHost)); dst += Engine::kGdpR;
+        CK(cudaMemcpy(dst, l.qkv, Engine::kGdpQ, cudaMemcpyDeviceToHost)); dst += Engine::kGdpQ;
+    }
+}
+void gdp_host_to_live(Engine& E, const std::vector<uint8_t>& in) {
+    const uint8_t* src = in.data();
+    for (auto& l : E.L) {
+        if (!l.S) continue;
+        CK(cudaMemcpy(l.S, src, Engine::kGdpS, cudaMemcpyHostToDevice)); src += Engine::kGdpS;
+        CK(cudaMemcpy(l.raw, src, Engine::kGdpR, cudaMemcpyHostToDevice)); src += Engine::kGdpR;
+        CK(cudaMemcpy(l.qkv, src, Engine::kGdpQ, cudaMemcpyHostToDevice)); src += Engine::kGdpQ;
+    }
+}
+
+/// Host-RAM GDP checkpoint captured at queued-peer LCP boundaries or periodic strides during prefill.
+struct PrefixCkpt {
+    std::vector<int> ids;           // key_ids[0..len)
+    int len = 0, spos = 0;
+    bool pinned_lcp = false;
+    std::vector<uint8_t> gdp;
+};
+/// Single read-only shared prefix KV region pinned at the very top of the elastic VRAM pool:
+/// [kv_pool_top - len * kv_tok, kv_pool_top), referenced by all matching active agents with zero KV duplication.
+struct SharedPrefix {
+    std::vector<int> ids;           // key_ids[0..len)
+    int len = 0, spos = 0, refcnt = 0;
+    uint8_t* kv_base = nullptr;     // kv_pool_top - kv_tok
+    std::vector<uint8_t> gdp;
+    void clear() { ids.clear(); gdp.clear(); len = spos = refcnt = 0; kv_base = nullptr; }
+};
 
 /// Zero-VRAM prompt/history n-gram lookup drafter (inspired by Strata ncx_spec2.inc).
 /// Tracks the last 64k tokens with O(1) incremental sync and proposes up to kLookMax tokens whenever the
@@ -446,10 +531,17 @@ struct ActiveReq {
     Sampling sp;
     std::mt19937_64 rng;
     std::vector<int> ids;           // full token history (prompt + emitted so far)
-    int pos = 0, spos = 0, cap = 0; // pos: tokens in KV/GDP; cap: reserved KV tokens in VRAM
-    uint8_t* kv_top = nullptr;      // top byte pointer of KV region in pool (grows downward)
+    int pos = 0, spos = 0, cap = 0; // pos: total tokens (shared + private); cap: reserved PRIVATE KV tokens in VRAM
+    uint8_t* kv_top = nullptr;      // top byte pointer of PRIVATE KV region in pool (grows downward)
     uint8_t* gdp_base = nullptr;    // nullptr for slot 0 (live l.S/raw/qkv), else in pool
     uint8_t* bottom = nullptr;      // lowest byte used by this slot in pool
+    uint8_t* sh_base = nullptr;     // optional shared read-only prefix KV base (pos 0..sh_len-1)
+    int sh_len = 0;                 // shared prefix token count (0 = none)
+    bool prefilling = false;        // true while slot 0 is running chunked prefill interleaved with decode
+    int pf_idx = 0, pf_target_lcp = 0;
+    std::vector<int> pf_ids, pf_key_ids, pf_img_at;
+    std::vector<float> pf_img_rows;
+    Clock::time_point t_pf0;
     int nx = -1, d = -1, d2 = -1, d3 = -1;
     std::vector<std::pair<int, double>> qd, qd2, qd3;
     float d2_ema = 0.5f, d3_ema = 0.45f;
@@ -516,22 +608,56 @@ int serve(Engine& E, int win) {
     Snap sn;
     SessionCache scache;
     scache.init();
+    std::vector<PrefixCkpt> pfx_ckpts;
+    const int prefill_chunk = env_int("NC_PREFILL_CHUNK", 512);
+    const int prefill_decode_steps = std::max(1, env_int("NC_PREFILL_DECODE_STEPS", 8));
+    const int pfx_max_ckpts = std::max(0, env_int("NC_PFX_CKPTS", 6));
+    const int pfx_stride = std::max(256, env_int("NC_PFX_STRIDE", 1024));
+    const bool use_spfx = E.kv_elastic && E.kv8 && env_int("NC_SHARED_PREFIX", 1) != 0;
     std::string line;
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.rfind("BGEN ", 0) == 0) {
-            // Continuous-batching scheduler: handles 1..max_batch concurrent BGEN requests seamlessly.
-            // B == 1 uses the exact fast MTP path; B >= 2 runs step_batch() reading dense weights once per step.
+            // Continuous-batching scheduler: handles 1..max_batch concurrent BGEN requests seamlessly,
+            // with Phase 2 chunked prefill interleaved with active decode and Phase 3 shared read-only prefix KV.
             std::vector<ActiveReq> active;
             std::deque<std::string> deferred;
+            SharedPrefix spfx;
             deferred.push_back(std::move(line));
             E.cpu->awake(true);
 
             auto align_cap = [](int n) { return ((n + 511) / 512) * 512; };
             auto align_down_256 = [](uint8_t* p) -> uint8_t* { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
+            auto spfx_bytes = [&]() -> size_t { return spfx.refcnt > 0 ? (size_t) spfx.len * (size_t) E.kv_tok : 0; };
+            auto slot_pool_top = [&]() -> uint8_t* { return kv_pool_top - spfx_bytes(); };
+            auto sync_kv_top = [&]() {
+                if (active.empty() || spfx.refcnt == 0 || active[0].sh_len > 0) E.set_kv_top(kv_pool_top);
+                else E.set_kv_top(slot_pool_top());
+            };
+            auto save_pfx_ckpt = [&](const std::vector<int>& key_ids, int len, bool is_lcp) {
+                if (!use_spfx || pfx_max_ckpts <= 0 || len < 256 || spfx.refcnt > 0 || (int) key_ids.size() < len) return;
+                for (auto& c : pfx_ckpts) {
+                    if (c.len == len && std::equal(c.ids.begin(), c.ids.end(), key_ids.begin())) {
+                        if (is_lcp) c.pinned_lcp = true;
+                        return;
+                    }
+                }
+                while ((int) pfx_ckpts.size() >= pfx_max_ckpts) {
+                    auto it = std::find_if(pfx_ckpts.begin(), pfx_ckpts.end(), [](const PrefixCkpt& c) { return !c.pinned_lcp; });
+                    if (it == pfx_ckpts.end()) it = pfx_ckpts.begin();
+                    pfx_ckpts.erase(it);
+                }
+                PrefixCkpt ck;
+                ck.ids.assign(key_ids.begin(), key_ids.begin() + len);
+                ck.len = len;
+                ck.spos = E.spos;
+                ck.pinned_lcp = is_lcp;
+                gdp_live_to_host(E, ck.gdp);
+                pfx_ckpts.push_back(std::move(ck));
+            };
 
-            auto pool_bytes_needed = [&](const std::vector<int>& caps) -> size_t {
-                size_t tot = 0;
+            auto pool_bytes_needed = [&](const std::vector<int>& caps, int override_spfx_len = -1) -> size_t {
+                size_t tot = override_spfx_len >= 0 ? (size_t) override_spfx_len * (size_t) E.kv_tok : spfx_bytes();
                 for (size_t i = 0; i < caps.size(); ++i) {
                     tot += (size_t) caps[i] * (size_t) E.kv_tok;
                     if (i > 0) tot = ((tot + 255) & ~(size_t) 255) + gdp_aligned;
@@ -541,10 +667,14 @@ int serve(Engine& E, int win) {
 
             auto repack_slots = [&](const std::vector<int>& new_caps) {
                 const size_t B = active.size();
-                if (B == 0) { E.pool_fit_bytes(0, true); return; }
-                // Compute new layout downward from kv_pool_top
+                if (B == 0) {
+                    E.set_kv_top(kv_pool_top);
+                    E.pool_fit_bytes(0, true);
+                    return;
+                }
+                // Compute new layout downward from slot_pool_top() (below pinned spfx if active)
                 std::vector<uint8_t*> n_kv_top(B), n_gdp(B, nullptr), n_bot(B);
-                uint8_t* cur = kv_pool_top;
+                uint8_t* cur = slot_pool_top();
                 for (size_t i = 0; i < B; ++i) {
                     n_kv_top[i] = cur;
                     cur -= (size_t) new_caps[i] * (size_t) E.kv_tok;
@@ -559,7 +689,7 @@ int serve(Engine& E, int win) {
                 // Move slots: verify strict global non-overlap against every unmoved slot before in-place D2D;
                 // otherwise fall back to 100%-safe host staging.
                 bool simple_down = true, simple_up = true;
-                for (size_t i = 1; i < B; ++i) {
+                for (size_t i = 0; i < B; ++i) {
                     if (n_bot[i] > active[i].bottom) simple_down = false;
                     if (n_kv_top[i] < active[i].kv_top) simple_up = false;
                     for (size_t j = 0; j < i; ++j)
@@ -568,7 +698,7 @@ int serve(Engine& E, int win) {
                         if (n_bot[i] < active[j].kv_top) simple_up = false;
                 }
                 auto move_one = [&](size_t i) {
-                    const size_t kb = (size_t) active[i].pos * (size_t) E.kv_tok;
+                    const size_t kb = (size_t) std::max(0, active[i].pos - active[i].sh_len) * (size_t) E.kv_tok;
                     if (n_kv_top[i] != active[i].kv_top && kb > 0)
                         safe_d2d(n_kv_top[i] - kb, active[i].kv_top - kb, kb);
                     if (i > 0 && n_gdp[i] != active[i].gdp_base && active[i].gdp_base)
@@ -583,76 +713,122 @@ int serve(Engine& E, int win) {
                 } else if (simple_up) {
                     for (size_t i = 0; i < B; ++i) move_one(i);
                 } else {
-                    // Mixed direction: stage extra slots to host RAM temporarily (rare)
+                    // Mixed direction: stage slots to host RAM temporarily (rare)
                     std::vector<std::vector<uint8_t>> hkv(B), hgdp(B);
-                    for (size_t i = 1; i < B; ++i) {
-                        const size_t kb = (size_t) active[i].pos * (size_t) E.kv_tok;
-                        hkv[i].resize(kb);
-                        if (kb) CK(cudaMemcpy(hkv[i].data(), active[i].kv_top - kb, kb, cudaMemcpyDeviceToHost));
-                        hgdp[i].resize(gdp_aligned);
-                        if (active[i].gdp_base) CK(cudaMemcpy(hgdp[i].data(), active[i].gdp_base, gdp_aligned, cudaMemcpyDeviceToHost));
+                    for (size_t i = 0; i < B; ++i) {
+                        const size_t kb = (size_t) std::max(0, active[i].pos - active[i].sh_len) * (size_t) E.kv_tok;
+                        if (i > 0 || n_kv_top[0] != active[0].kv_top) {
+                            hkv[i].resize(kb);
+                            if (kb) CK(cudaMemcpy(hkv[i].data(), active[i].kv_top - kb, kb, cudaMemcpyDeviceToHost));
+                        }
+                        if (i > 0) {
+                            hgdp[i].resize(gdp_aligned);
+                            if (active[i].gdp_base) CK(cudaMemcpy(hgdp[i].data(), active[i].gdp_base, gdp_aligned, cudaMemcpyDeviceToHost));
+                        }
                     }
                     for (size_t i = 0; i < B; ++i) {
+                        const bool moved0 = (i == 0 && n_kv_top[0] != active[0].kv_top);
                         active[i].cap = new_caps[i];
                         active[i].kv_top = n_kv_top[i];
                         active[i].gdp_base = n_gdp[i];
                         active[i].bottom = n_bot[i];
-                        if (i > 0) {
+                        if (i > 0 || moved0) {
                             const size_t kb = hkv[i].size();
                             if (kb) CK(cudaMemcpy(active[i].kv_top - kb, hkv[i].data(), kb, cudaMemcpyHostToDevice));
-                            CK(cudaMemcpy(active[i].gdp_base, hgdp[i].data(), gdp_aligned, cudaMemcpyHostToDevice));
                         }
+                        if (i > 0) CK(cudaMemcpy(active[i].gdp_base, hgdp[i].data(), gdp_aligned, cudaMemcpyHostToDevice));
                     }
                 }
+                sync_kv_top();
                 E.pool_fit_bytes((size_t) (kv_pool_top - active.back().bottom), true);
             };
 
             auto finish_slot = [&](size_t idx) {
                 ActiveReq r = std::move(active[idx]);
                 const double gen_ms = ms_since(r.t_gen0);
+                if (r.prefilling && r.ids.empty() && !r.pf_key_ids.empty()) {
+                    const size_t n_ok = std::min<size_t>((size_t) std::max(0, r.pos), r.pf_key_ids.size());
+                    r.ids.assign(r.pf_key_ids.begin(), r.pf_key_ids.begin() + (ptrdiff_t) n_ok);
+                }
                 printf("BDONE %d %d %d %.1f %.1f %s %d %d %d\n", r.rid, r.produced, r.prompt_len, r.prompt_ms, gen_ms, r.fin, r.keep, r.n_dr, r.n_ac);
                 fflush(stdout);
                 fprintf(stderr, "request[%d]: %d prompt tokens (%d reused) in %.0f ms, %d written in %.0f ms (%.1f tok/s), %s; drafts %d accepted %d (%.0f %%)\n",
                         r.rid, r.prompt_len, r.keep, r.prompt_ms, r.produced, gen_ms, r.produced / std::max(1e-3, gen_ms) * 1e3, r.fin, r.n_dr, r.n_ac, 100.0 * r.n_ac / std::max(1, r.n_dr));
                 if (active.size() == 1) {
+                    if (r.sh_len > 0) {
+                        --spfx.refcnt;
+                        if (spfx.refcnt == 0) {
+                            // Keep spfx as a PrefixCkpt while its KV remains live at kv_pool_top (0ms reuse for wave 2!)
+                            if (use_spfx && pfx_max_ckpts > 0 && spfx.len >= 256 && !spfx.gdp.empty()) {
+                                pfx_ckpts.clear();
+                                pfx_ckpts.push_back(PrefixCkpt{std::move(spfx.ids), spfx.len, spfx.spos, true, std::move(spfx.gdp)});
+                            }
+                            spfx.clear();
+                        }
+                    }
+                    E.set_kv_top(kv_pool_top);
                     // Last active slot: keep it live in VRAM (E.pos/seq) for 0ms next-turn reuse AND save in scache
+                    // (when r.sh_len > 0, spfx + r's private suffix are already physically contiguous at kv_pool_top!)
                     E.pos = r.pos; E.spos = r.spos; seq = r.ids;
                     scache.save(E, seq);
                     active.clear();
                     return;
                 }
                 static const bool batch_save = env_int("NC_BATCH_SAVE", 0) != 0;
-                if (batch_save) scache.save_from(E, r.ids, r.pos, r.spos, r.gdp_base, r.kv_top);
+                if (batch_save && r.sh_len == 0) scache.save_from(E, r.ids, r.pos, r.spos, r.gdp_base, r.kv_top);
+                if (r.sh_len > 0) {
+                    --spfx.refcnt;
+                    if (spfx.refcnt == 0) spfx.clear();
+                }
                 if (idx == 0) {
-                    // Promote the bottom-most slot into slot 0 (zero sliding of middle slots!)
+                    pfx_ckpts.clear();
+                    // Promote the bottom-most slot into slot 0 (zero sliding of middle slots when it fits!)
                     ActiveReq prom = std::move(active.back());
                     active.pop_back();
-                    const int new_cap0 = std::max(r.cap, align_cap(prom.pos + 2048));
-                    if (new_cap0 > r.cap && active.size() > 1) {
-                        // Need more space at slot 0: copy promoted to host, repack remaining, then restore to slot 0
-                        const size_t kb = (size_t) prom.pos * (size_t) E.kv_tok;
-                        std::vector<uint8_t> hkv(kb);
-                        if (kb) CK(cudaMemcpy(hkv.data(), prom.kv_top - kb, kb, cudaMemcpyDeviceToHost));
+                    uint8_t* const top0 = slot_pool_top();
+                    const int priv_pos = std::max(0, prom.pos - prom.sh_len);
+                    const size_t kb = (size_t) priv_pos * (size_t) E.kv_tok;
+                    const int hr0 = std::min(2048, std::max(128, prom.max_new - prom.produced + 64));
+                    const int need_cap0 = std::min(E.ctx - prom.sh_len, align_cap(priv_pos + hr0));
+                    if (active.size() == 1) {
                         gdp_to_live(E, prom.gdp_base);
-                        active[0] = std::move(prom);
-                        active[0].gdp_base = nullptr; active[0].kv_top = kv_pool_top; active[0].cap = r.cap; active[0].pos = 0;
-                        std::vector<int> caps;
-                        caps.push_back(new_cap0);
-                        for (size_t i = 1; i < active.size(); ++i) caps.push_back(active[i].cap);
-                        repack_slots(caps);
-                        if (kb) CK(cudaMemcpy(kv_pool_top - kb, hkv.data(), kb, cudaMemcpyHostToDevice));
-                        active[0].pos = (int) (kb / (size_t) E.kv_tok);
-                    } else {
-                        gdp_to_live(E, prom.gdp_base);
-                        const size_t kb = (size_t) prom.pos * (size_t) E.kv_tok;
-                        if (kb) safe_d2d(kv_pool_top - kb, prom.kv_top - kb, kb);
+                        if (kb) safe_d2d(top0 - kb, prom.kv_top - kb, kb);
                         prom.gdp_base = nullptr;
-                        prom.kv_top = kv_pool_top;
-                        prom.cap = active.size() == 1 ? std::max(prom.cap, new_cap0) : r.cap;
-                        prom.bottom = kv_pool_top - (size_t) prom.cap * (size_t) E.kv_tok;
+                        prom.kv_top = top0;
+                        prom.cap = std::max(prom.cap, need_cap0);
+                        prom.bottom = top0 - (size_t) prom.cap * (size_t) E.kv_tok;
                         active[0] = std::move(prom);
+                    } else {
+                        const int avail0 = (int) ((top0 - active[1].kv_top) / (size_t) E.kv_tok);
+                        if (need_cap0 > avail0) {
+                            std::vector<uint8_t> hkv(kb);
+                            if (kb) CK(cudaMemcpy(hkv.data(), prom.kv_top - kb, kb, cudaMemcpyDeviceToHost));
+                            gdp_to_live(E, prom.gdp_base);
+                            const int saved_pos = prom.pos;
+                            active[0] = std::move(prom);
+                            active[0].gdp_base = nullptr;
+                            active[0].kv_top = top0;
+                            active[0].cap = avail0;
+                            active[0].bottom = active[1].kv_top;
+                            active[0].pos = active[0].sh_len;
+                            std::vector<int> caps;
+                            caps.push_back(need_cap0);
+                            for (size_t i = 1; i < active.size(); ++i) caps.push_back(active[i].cap);
+                            repack_slots(caps);
+                            if (kb) CK(cudaMemcpy(active[0].kv_top - kb, hkv.data(), kb, cudaMemcpyHostToDevice));
+                            active[0].pos = saved_pos;
+                        } else {
+                            gdp_to_live(E, prom.gdp_base);
+                            if (kb) safe_d2d(top0 - kb, prom.kv_top - kb, kb);
+                            prom.gdp_base = nullptr;
+                            prom.kv_top = top0;
+                            prom.cap = avail0;
+                            prom.bottom = active[1].kv_top;
+                            active[0] = std::move(prom);
+                        }
                     }
                     E.pos = active[0].pos; E.spos = active[0].spos; seq = active[0].ids;
+                    sync_kv_top();
                     E.pool_fit_bytes((size_t) (kv_pool_top - active.back().bottom), true);
                 } else {
                     active.erase(active.begin() + (ptrdiff_t) idx);
@@ -660,6 +836,19 @@ int serve(Engine& E, int win) {
                     for (auto& a : active) caps.push_back(a.cap);
                     repack_slots(caps);
                 }
+            };
+
+            auto emit_first_token = [&](size_t slot_idx) {
+                ActiveReq& a0 = active[slot_idx];
+                bool done_now = false;
+                if (a0.nx == kEos) { a0.fin = "stop"; done_now = true; }
+                else {
+                    printf("BT %d %d\n", a0.rid, a0.nx); fflush(stdout);
+                    ++a0.produced; a0.ids.push_back(a0.nx);
+                    if (a0.produced >= a0.max_new) { a0.fin = "length"; done_now = true; }
+                    else if (in.take_bstop(a0.rid)) { a0.fin = "stop"; done_now = true; }
+                }
+                if (done_now) finish_slot(slot_idx);
             };
 
             auto try_admit = [&](const std::string& cmd) -> bool {
@@ -675,58 +864,7 @@ int serve(Engine& E, int win) {
                     fflush(stdout);
                     return true;
                 }
-                const int headroom = std::min(4096, std::max(128, max_new + 64));
-                const int new_cap0 = std::min(E.ctx, align_cap((int) ids.size() + headroom));
-                if (!active.empty()) {
-                    // Check exact final VRAM layout (slot 0 keeps max(new_cap0, active[0].cap) when not repacking down)
-                    const int eff_cap0 = std::max(new_cap0, active[0].cap);
-                    const int old0_hr = std::min(2048, std::max(128, active[0].max_new - active[0].produced + 64));
-                    const int old0_cap = std::min(E.ctx, std::max(active[0].cap, align_cap(active[0].pos + old0_hr)));
-                    std::vector<int> want_caps;
-                    want_caps.push_back(eff_cap0);
-                    for (size_t i = 1; i < active.size(); ++i) want_caps.push_back(active[i].cap);
-                    want_caps.push_back(old0_cap);
-                    if (pool_bytes_needed(want_caps) > pool_limit_bytes) return false;   // defer until a slot frees up
-                    // Move active[0] to the bottom of the pool so slot 0 is free for fast CUDA-graph prefill!
-                    if (new_cap0 > active[0].cap && active.size() > 1) {
-                        std::vector<int> caps;
-                        caps.push_back(new_cap0);
-                        for (size_t i = 1; i < active.size(); ++i) caps.push_back(active[i].cap);
-                        repack_slots(caps);
-                    } else if (new_cap0 > active[0].cap) {
-                        active[0].cap = new_cap0;
-                        active[0].bottom = kv_pool_top - (size_t) new_cap0 * (size_t) E.kv_tok;
-                    }
-                    uint8_t* new_top = active.back().bottom;
-                    uint8_t* new_kv_bot = new_top - (size_t) old0_cap * (size_t) E.kv_tok;
-                    uint8_t* new_gdp = align_down_256(new_kv_bot - gdp_aligned);
-                    E.pool_fit_bytes((size_t) (kv_pool_top - new_gdp), false);
-                    CK(cudaStreamSynchronize(E.cp));
-                    gdp_from_live(E, new_gdp);
-                    const size_t kb0 = (size_t) active[0].pos * (size_t) E.kv_tok;
-                    if (kb0) safe_d2d(new_top - kb0, kv_pool_top - kb0, kb0);
-                    ActiveReq moved = std::move(active[0]);
-                    moved.cap = old0_cap;
-                    moved.kv_top = new_top;
-                    moved.gdp_base = new_gdp;
-                    moved.bottom = new_gdp;
-                    moved.d = -1; moved.qd.clear(); moved.d2 = -1; moved.qd2.clear(); moved.d3 = -1; moved.qd3.clear();
-                    active.push_back(std::move(moved));
-                    // Slot 0 is now free; clear E.pos/seq so prefill starts cleanly for the new request
-                    E.pos = 0; E.spos = 0; seq.clear(); sn.ok = false;
-                }
-                ActiveReq r;
-                r.rid = rid; r.max_new = max_new; r.sp = sp; r.prompt_len = (int) ids.size();
-                r.rng.seed(sp.has_seed ? sp.seed : std::random_device{}() * 0x9e3779b97f4a7c15ull ^ (uint64_t) Clock::now().time_since_epoch().count());
-                r.cap = active.empty() ? new_cap0 : std::max(new_cap0, active[0].cap);
-                r.kv_top = kv_pool_top; r.gdp_base = nullptr;
-                r.bottom = kv_pool_top - (size_t) r.cap * (size_t) E.kv_tok;
-
-                E.lthr = sp.temp > 0.f ? sp.temp * std::log(std::max(sp.min_p, 1e-4f)) : 0.f;
                 const auto t0 = Clock::now();
-                auto starts_with = [&](const std::vector<int>& a, int n) {
-                    return n > 0 && (int) a.size() >= n && (int) ids.size() > n && std::equal(a.begin(), a.begin() + n, ids.begin());
-                };
                 std::vector<float> img_rows; std::vector<int> img_at;
                 std::vector<int> key_ids = ids;
                 if (!emb_path.empty()) {
@@ -745,30 +883,205 @@ int serve(Engine& E, int win) {
                         key_ids[i] = img_row_tag(img_rows.data() + (size_t) ri * kDim);
                         ++ri;
                     }
-                    E.img_at = img_at.data(); E.img_at_n = (int64_t) img_at.size(); E.img_emb = img_rows.data();
                     fprintf(stderr, "images: %d [IMG] rows from %s\n", ri, emb_path.c_str());
                 }
                 auto starts_with_k = [&](const std::vector<int>& a, int n) {
                     return n > 0 && (int) a.size() >= n && (int) key_ids.size() > n && std::equal(a.begin(), a.begin() + n, key_ids.begin());
                 };
-                const bool solo = active.empty();
-                int keep = 0;
-                if (solo && starts_with_k(seq, E.pos)) keep = E.pos;
-                else if (solo && sn.ok && starts_with_k(sn.ids, sn.pos)) { snap_restore(E, sn); keep = sn.pos; }
-                else {
-                    const int hit = scache.find_best(key_ids);
-                    if (hit >= 0) scache.items[(size_t) hit].lru = ++scache.tick;
-                    if (solo) scache.save(E, seq);
-                    if (hit >= 0) {
-                        const int hit2 = scache.find_best(key_ids);
-                        if (hit2 >= 0) keep = scache.restore(E, hit2, seq, solo);
-                        else E.reset();
+
+                // Phase 3: check active SharedPrefix OR promotable PrefixCkpt on active[0] BEFORE mutating VRAM layout!
+                bool hit_spfx = false;
+                int promote_ck = -1;
+                int match_sh_len = 0;
+                if (!active.empty() && use_spfx) {
+                    if (spfx.refcnt > 0 && starts_with_k(spfx.ids, spfx.len)) {
+                        hit_spfx = true;
+                        match_sh_len = spfx.len;
+                    } else if (spfx.refcnt == 0 && active.size() == 1 && !active[0].prefilling && !pfx_ckpts.empty()) {
+                        for (int ci = 0; ci < (int) pfx_ckpts.size(); ++ci) {
+                            const auto& ck = pfx_ckpts[(size_t) ci];
+                            if (ck.len > match_sh_len && ck.len <= active[0].pos && (int) active[0].ids.size() >= ck.len
+                                && std::equal(ck.ids.begin(), ck.ids.end(), active[0].ids.begin())
+                                && starts_with_k(ck.ids, ck.len)) {
+                                promote_ck = ci;
+                                match_sh_len = ck.len;
+                            }
+                        }
+                    }
+                }
+
+                const int headroom = std::min(4096, std::max(128, max_new + 64));
+                const int priv_prompt = (int) ids.size() - match_sh_len;
+                const int new_cap0 = std::min(E.ctx - match_sh_len, align_cap(priv_prompt + headroom));
+                int eff_cap0 = new_cap0;
+
+                if (!active.empty()) {
+                    const int old0_sh = promote_ck >= 0 ? match_sh_len : active[0].sh_len;
+                    const int old0_priv = std::max(0, active[0].pos - old0_sh);
+                    const int old0_hr = std::min(2048, std::max(128, active[0].max_new - active[0].produced + 64));
+                    const int old0_cap = std::min(E.ctx - old0_sh,
+                        promote_ck >= 0 ? align_cap(old0_priv + old0_hr) : std::max(active[0].cap, align_cap(old0_priv + old0_hr)));
+                    eff_cap0 = active.size() == 1 ? new_cap0 : std::max(new_cap0, active[0].cap);
+                    std::vector<int> want_caps;
+                    want_caps.push_back(eff_cap0);
+                    for (size_t i = 1; i < active.size(); ++i) want_caps.push_back(active[i].cap);
+                    want_caps.push_back(old0_cap);
+                    const int ov_spfx = promote_ck >= 0 ? match_sh_len : -1;
+                    if (pool_bytes_needed(want_caps, ov_spfx) > pool_limit_bytes) return false;   // defer cleanly!
+
+                    if (promote_ck >= 0) {
+                        // Promote [0..L) at kv_pool_top into read-only SharedPrefix IN-PLACE (zero KV copy of prefix!)
+                        const PrefixCkpt& ck = pfx_ckpts[(size_t) promote_ck];
+                        spfx.ids = ck.ids;
+                        spfx.len = ck.len;
+                        spfx.spos = ck.spos;
+                        spfx.gdp = ck.gdp;
+                        spfx.kv_base = kv_pool_top - (size_t) E.kv_tok;
+                        spfx.refcnt = 2;   // active[0] + new request r
+                        uint8_t* const top0 = slot_pool_top();
+                        active[0].sh_base = spfx.kv_base;
+                        active[0].sh_len = spfx.len;
+                        active[0].kv_top = top0;
+                        uint8_t* const new_top = top0 - (size_t) eff_cap0 * (size_t) E.kv_tok;
+                        uint8_t* const new_kv_bot = new_top - (size_t) old0_cap * (size_t) E.kv_tok;
+                        uint8_t* const new_gdp = align_down_256(new_kv_bot - gdp_aligned);
+                        E.pool_fit_bytes((size_t) (kv_pool_top - new_gdp), false);
+                        CK(cudaStreamSynchronize(E.cp));
+                        gdp_from_live(E, new_gdp);
+                        const size_t kb0 = (size_t) old0_priv * (size_t) E.kv_tok;
+                        if (kb0) safe_d2d(new_top - kb0, top0 - kb0, kb0);
+                        ActiveReq moved = std::move(active[0]);
+                        moved.cap = old0_cap;
+                        moved.kv_top = new_top;
+                        moved.gdp_base = new_gdp;
+                        moved.bottom = new_gdp;
+                        moved.d = -1; moved.qd.clear(); moved.d2 = -1; moved.qd2.clear(); moved.d3 = -1; moved.qd3.clear();
+                        active.push_back(std::move(moved));
                     } else {
-                        E.reset();
+                        if (hit_spfx) ++spfx.refcnt;
+                        uint8_t* const top0 = slot_pool_top();
+                        if (new_cap0 > active[0].cap && active.size() > 1) {
+                            std::vector<int> caps;
+                            caps.push_back(new_cap0);
+                            for (size_t i = 1; i < active.size(); ++i) caps.push_back(active[i].cap);
+                            repack_slots(caps);
+                        }
+                        uint8_t* const new_top = active.size() == 1 ? (top0 - (size_t) eff_cap0 * (size_t) E.kv_tok) : active.back().bottom;
+                        uint8_t* const new_kv_bot = new_top - (size_t) old0_cap * (size_t) E.kv_tok;
+                        uint8_t* const new_gdp = align_down_256(new_kv_bot - gdp_aligned);
+                        E.pool_fit_bytes((size_t) (kv_pool_top - new_gdp), false);
+                        CK(cudaStreamSynchronize(E.cp));
+                        gdp_from_live(E, new_gdp);
+                        const size_t kb0 = (size_t) old0_priv * (size_t) E.kv_tok;
+                        if (kb0) safe_d2d(new_top - kb0, active[0].kv_top - kb0, kb0);
+                        ActiveReq moved = std::move(active[0]);
+                        moved.cap = old0_cap;
+                        moved.kv_top = new_top;
+                        moved.gdp_base = new_gdp;
+                        moved.bottom = new_gdp;
+                        moved.d = -1; moved.qd.clear(); moved.d2 = -1; moved.qd2.clear(); moved.d3 = -1; moved.qd3.clear();
+                        active.push_back(std::move(moved));
+                    }
+                    // Slot 0 is now free for the new request
+                    E.pos = 0; E.spos = 0; seq.clear(); sn.ok = false;
+                }
+
+                const bool solo = active.empty();
+                uint8_t* const top0 = slot_pool_top();
+                ActiveReq r;
+                r.rid = rid; r.max_new = max_new; r.sp = sp; r.prompt_len = (int) ids.size();
+                r.rng.seed(sp.has_seed ? sp.seed : std::random_device{}() * 0x9e3779b97f4a7c15ull ^ (uint64_t) Clock::now().time_since_epoch().count());
+                r.cap = eff_cap0;
+                r.kv_top = top0;
+                r.gdp_base = nullptr;
+                r.bottom = top0 - (size_t) r.cap * (size_t) E.kv_tok;
+                if (hit_spfx || promote_ck >= 0) {
+                    r.sh_base = spfx.kv_base;
+                    r.sh_len = spfx.len;
+                }
+
+                // Ensure E.set_kv_top matches slot 0 (kv_pool_top if sharing spfx or no spfx, else top0 below spfx)
+                E.set_kv_top((r.sh_len > 0 || spfx.refcnt == 0) ? kv_pool_top : top0);
+                E.lthr = sp.temp > 0.f ? sp.temp * std::log(std::max(sp.min_p, 1e-4f)) : 0.f;
+
+                int keep = 0;
+                if (hit_spfx || promote_ck >= 0) {
+                    const auto a = Clock::now();
+                    gdp_host_to_live(E, spfx.gdp);
+                    E.pos = spfx.len;
+                    E.spos = spfx.spos;
+                    keep = spfx.len;
+                    fprintf(stderr, "shared prefix: request[%d] reused %d tokens (%s, refcnt=%d) in %.1f ms\n",
+                            rid, keep, promote_ck >= 0 ? "promoted" : "hit", spfx.refcnt, ms_since(a));
+                } else if (solo && starts_with_k(seq, E.pos)) {
+                    keep = E.pos;
+                } else if (solo && sn.ok && starts_with_k(sn.ids, sn.pos)) {
+                    snap_restore(E, sn); keep = sn.pos;
+                    pfx_ckpts.erase(std::remove_if(pfx_ckpts.begin(), pfx_ckpts.end(), [&](const PrefixCkpt& c) { return c.len > keep; }), pfx_ckpts.end());
+                } else {
+                    // Bonus: sequential solo request sharing a PrefixCkpt with the live KV still at kv_pool_top!
+                    int solo_ck = -1, solo_ck_len = 0;
+                    if (solo && use_spfx && spfx.refcnt == 0 && !pfx_ckpts.empty()) {
+                        for (int ci = 0; ci < (int) pfx_ckpts.size(); ++ci) {
+                            const auto& ck = pfx_ckpts[(size_t) ci];
+                            if (ck.len > solo_ck_len && ck.len <= E.pos && (int) seq.size() >= ck.len
+                                && std::equal(ck.ids.begin(), ck.ids.end(), seq.begin())
+                                && starts_with_k(ck.ids, ck.len)) {
+                                solo_ck = ci;
+                                solo_ck_len = ck.len;
+                            }
+                        }
+                    }
+                    if (solo_ck >= 0) {
+                        const auto a = Clock::now();
+                        const PrefixCkpt& ck = pfx_ckpts[(size_t) solo_ck];
+                        gdp_host_to_live(E, ck.gdp);
+                        E.pos = ck.len; E.spos = ck.spos;
+                        keep = ck.len;
+                        pfx_ckpts.erase(std::remove_if(pfx_ckpts.begin(), pfx_ckpts.end(), [&](const PrefixCkpt& c) { return c.len > keep; }), pfx_ckpts.end());
+                        fprintf(stderr, "prefix ckpt: request[%d] reused %d tokens in %.1f ms\n", rid, keep, ms_since(a));
+                    } else {
+                        const int hit = scache.find_best(key_ids);
+                        if (hit >= 0) scache.items[(size_t) hit].lru = ++scache.tick;
+                        if (solo) scache.save(E, seq);
+                        if (hit >= 0) {
+                            const int hit2 = scache.find_best(key_ids);
+                            if (hit2 >= 0) {
+                                keep = scache.restore(E, hit2, seq, solo, r.kv_top);
+                                if (spfx.refcnt == 0) pfx_ckpts.clear();
+                            } else {
+                                E.reset();
+                                if (spfx.refcnt == 0) pfx_ckpts.clear();
+                            }
+                        } else {
+                            E.reset();
+                            if (spfx.refcnt == 0) pfx_ckpts.clear();
+                        }
                     }
                 }
                 if (solo) E.kv_fit((long long) ids.size(), true);
                 seq = key_ids;
+
+                // Phase 2: Chunked Prefill when other agents are actively decoding and remaining prompt > prefill_chunk!
+                if (!solo && prefill_chunk > 0 && (int) ids.size() - keep > prefill_chunk) {
+                    r.prefilling = true;
+                    r.pf_idx = keep;
+                    r.pos = keep;
+                    r.spos = E.spos;
+                    r.keep = keep;
+                    r.mtp_valid = false;
+                    r.pf_ids = std::move(ids);
+                    r.pf_key_ids = std::move(key_ids);
+                    r.pf_img_rows = std::move(img_rows);
+                    r.pf_img_at = std::move(img_at);
+                    r.t_pf0 = t0;
+                    r.t_gen0 = t0;
+                    active[0] = std::move(r);
+                    return true;
+                }
+
+                // Synchronous prefill (solo request, or short suffix <= prefill_chunk such as a SharedPrefix hit!)
+                if (!img_at.empty()) { E.img_at = img_at.data(); E.img_at_n = (int64_t) img_at.size(); E.img_emb = img_rows.data(); }
                 auto draft_for = [&](ActiveReq& rq, int t) -> int {
                     rq.qd.clear();
                     if (!spec || rq.sp.temp <= 0.f) return E.best_of(t);
@@ -777,10 +1090,17 @@ int serve(Engine& E, int win) {
                     return draw(rq.qd, rq.rng);
                 };
                 bool retry_snapped = false;
+                int target_lcp = (solo && use_spfx && spfx.refcnt == 0) ? in.peek_bgen_lcp(ids, deferred) : 0;
+                int next_periodic = ((keep / pfx_stride) + 1) * pfx_stride;
                 for (size_t i = (size_t) keep; i < ids.size();) {
+                    if (solo && use_spfx && spfx.refcnt == 0 && target_lcp == 0) {
+                        const int l = in.peek_bgen_lcp(ids, deferred);
+                        if (l > (int) i) target_lcp = l;
+                    }
                     int T = (int) std::min<size_t>((size_t) win, ids.size() - i);
-                    // For long solo prompts (>= 1024 tokens), split the final token so `sn` captures ids[0..N-1):
-                    // retrying / regenerating the exact same prompt then reuses 99.99% of KV+GDP in ~2 ms!
+                    // Land exactly on queued peer's LCP boundary to capture a 100%-exact SharedPrefix checkpoint!
+                    if (target_lcp > (int) i && (int) i + T > target_lcp) T = target_lcp - (int) i;
+                    // For long solo prompts (>= 1024 tokens), split the final token so `sn` captures ids[0..N-1)
                     if (solo && !retry_snapped && ids.size() >= 1024 && i + (size_t) T == ids.size() && T > 1) {
                         T -= 1;
                     }
@@ -800,6 +1120,15 @@ int serve(Engine& E, int win) {
                     }
                     E.nohead = false;
                     E.pos += T; i += (size_t) T;
+                    if (solo && use_spfx && spfx.refcnt == 0 && !last) {
+                        if (target_lcp > 0 && (int) i == target_lcp) {
+                            save_pfx_ckpt(key_ids, (int) i, true);
+                            target_lcp = 0;
+                        } else if ((int) i >= next_periodic) {
+                            save_pfx_ckpt(key_ids, (int) i, false);
+                            next_periodic = ((int) i / pfx_stride + 1) * pfx_stride;
+                        }
+                    }
                     if (solo && !retry_snapped && ids.size() >= 1024 && i + 1 == ids.size()) {
                         std::vector<int> pre(key_ids.begin(), key_ids.begin() + (ptrdiff_t) i);
                         snap_take(E, sn, pre);
@@ -812,28 +1141,18 @@ int serve(Engine& E, int win) {
                 r.keep = keep;
                 r.mtp_valid = solo;
                 r.pos = E.pos; r.spos = E.spos;
-                r.ids = key_ids;
-                if (solo && !retry_snapped) snap_take(E, sn, key_ids);
+                r.ids = std::move(key_ids);
+                if (solo && !retry_snapped) snap_take(E, sn, r.ids);
                 r.t_gen0 = Clock::now();
-                // Place into active[0]
                 if (solo) active.push_back(std::move(r));
                 else active[0] = std::move(r);
-                // Emit first token
-                ActiveReq& a0 = active[0];
-                bool done_now = false;
-                if (a0.nx == kEos) { a0.fin = "stop"; done_now = true; }
-                else {
-                    printf("BT %d %d\n", a0.rid, a0.nx); fflush(stdout);
-                    ++a0.produced; a0.ids.push_back(a0.nx);
-                    if (a0.produced >= a0.max_new) { a0.fin = "length"; done_now = true; }
-                    else if (in.take_bstop(a0.rid)) { a0.fin = "stop"; done_now = true; }
-                }
-                if (done_now) finish_slot(0);
+                emit_first_token(0);
                 return true;
             };
 
             auto admit_pending = [&]() {
                 while ((int) active.size() < max_batch) {
+                    if (!active.empty() && active[0].prefilling) break;   // finish active chunked prefill before stealing slot 0
                     std::string next_cmd;
                     if (!deferred.empty()) {
                         next_cmd = std::move(deferred.front());
@@ -852,6 +1171,116 @@ int serve(Engine& E, int win) {
 
             admit_pending();
             while (!active.empty()) {
+                if (active[0].prefilling) {
+                    // Phase 2: Chunked Prefill on slot 0 interleaved with batched decode on active[1..B-1]!
+                    ActiveReq& a0 = active[0];
+                    sync_kv_top();
+                    E.pos = a0.pos; E.spos = a0.spos;
+                    E.lthr = a0.sp.temp > 0.f ? a0.sp.temp * std::log(std::max(a0.sp.min_p, 1e-4f)) : 0.f;
+                    const int chunk = std::min(win, prefill_chunk);
+                    const int rem = (int) a0.pf_ids.size() - a0.pf_idx;
+                    const int T = std::min(chunk, rem);
+                    const bool last = (a0.pf_idx + T == (int) a0.pf_ids.size());
+                    if (!a0.pf_img_at.empty()) {
+                        E.img_at = a0.pf_img_at.data();
+                        E.img_at_n = (int64_t) a0.pf_img_at.size();
+                        E.img_emb = a0.pf_img_rows.data();
+                    }
+                    E.nohead = !last; E.commit = true;
+                    E.step(a0.pf_ids.data() + a0.pf_idx, T);
+                    E.commit = false; E.nohead = false;
+                    E.img_at = nullptr; E.img_at_n = 0; E.img_emb = nullptr;
+                    E.pos += T;
+                    a0.pos = E.pos; a0.spos = E.spos; a0.pf_idx += T;
+                    if (last) {
+                        a0.nx = pick(E, T - 1, a0.sp, a0.rng);
+                        a0.prompt_ms = ms_since(a0.t_pf0);
+                        a0.ids = std::move(a0.pf_key_ids);
+                        a0.pf_ids.clear(); a0.pf_img_rows.clear(); a0.pf_img_at.clear();
+                        a0.prefilling = false;
+                        a0.t_gen0 = Clock::now();
+                        emit_first_token(0);
+                        admit_pending();
+                        continue;
+                    }
+                    printf("BPP %d %d %zu\n", a0.rid, a0.pf_idx, a0.pf_ids.size()); fflush(stdout);
+                    if (in.take_bstop(a0.rid)) {
+                        a0.fin = "stop";
+                        a0.prompt_ms = ms_since(a0.t_pf0);
+                        a0.t_gen0 = Clock::now();
+                        finish_slot(0);
+                        admit_pending();
+                        continue;
+                    }
+                    // Interleave up to prefill_decode_steps batched decode steps on decoding agents active[1..B-1]!
+                    for (int ds = 0; ds < prefill_decode_steps && active.size() > 1; ++ds) {
+                        const int B_all = (int) active.size();
+                        bool need_repack = false;
+                        std::vector<int> caps(B_all);
+                        caps[0] = active[0].cap;
+                        for (int i = 1; i < B_all; ++i) {
+                            caps[i] = active[(size_t) i].cap;
+                            const int priv_i = active[(size_t) i].pos - active[(size_t) i].sh_len;
+                            if (priv_i + 2 >= caps[i]) {
+                                const int hr = std::min(4096, std::max(128, active[(size_t) i].max_new - active[(size_t) i].produced + 64));
+                                caps[i] = std::min(E.ctx - active[(size_t) i].sh_len, align_cap(priv_i + hr));
+                                need_repack = true;
+                            }
+                        }
+                        if (need_repack) {
+                            if (pool_bytes_needed(caps) <= pool_limit_bytes) {
+                                repack_slots(caps);
+                            } else {
+                                bool evicted = false;
+                                for (size_t i = active.size(); i-- > 1;) {
+                                    if (active[i].pos - active[i].sh_len + 2 >= active[i].cap) {
+                                        active[i].fin = "length";
+                                        finish_slot(i);
+                                        evicted = true;
+                                    }
+                                }
+                                if (evicted) continue;
+                            }
+                        }
+                        const int D = (int) active.size() - 1;
+                        if (D <= 0) break;
+                        Engine::BatchSlot bs[Engine::kMaxBatch];
+                        int tok[Engine::kMaxBatch];
+                        float min_lthr = 0.f;
+                        for (int j = 0; j < D; ++j) {
+                            auto& a = active[(size_t) (j + 1)];
+                            a.mtp_valid = false; a.d = -1; a.qd.clear(); a.d2 = -1; a.qd2.clear(); a.d3 = -1; a.qd3.clear();
+                            tok[j] = a.nx;
+                            bs[j].pos = a.pos;
+                            bs[j].spos = a.spos;
+                            bs[j].kv_base = a.kv_top - (size_t) E.kv_tok;
+                            bs[j].gdp_base = a.gdp_base;
+                            bs[j].sh_base = a.sh_base;
+                            bs[j].sh_len = a.sh_len;
+                            const float lt = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
+                            if (lt < min_lthr) min_lthr = lt;
+                        }
+                        E.lthr = min_lthr;
+                        E.step_batch(tok, D, bs);
+                        std::vector<size_t> done_idx;
+                        for (int j = 0; j < D; ++j) {
+                            auto& a = active[(size_t) (j + 1)];
+                            a.pos += 1; a.spos = a.pos;
+                            const int s0 = pick(E, j, a.sp, a.rng);
+                            a.nx = s0;
+                            if (s0 == kEos) { a.fin = "stop"; done_idx.push_back((size_t) (j + 1)); }
+                            else {
+                                printf("BT %d %d\n", a.rid, s0);
+                                ++a.produced; a.ids.push_back(s0);
+                                if (a.produced >= a.max_new || a.pos + 2 >= E.ctx) { a.fin = "length"; done_idx.push_back((size_t) (j + 1)); }
+                                else if (in.take_bstop(a.rid)) { a.fin = "stop"; done_idx.push_back((size_t) (j + 1)); }
+                            }
+                        }
+                        fflush(stdout);
+                        for (size_t k = done_idx.size(); k-- > 0;) finish_slot(done_idx[k]);
+                    }
+                    continue;
+                }
                 if (active.size() == 1) {
                     // Exact fast B == 1 path with persistent SuffixDrafter (LOOK, 0 VRAM, up to 15 drafts) + adaptive MTP depth-1/2/3
                     static SuffixDrafter g_look;
@@ -864,11 +1293,12 @@ int serve(Engine& E, int win) {
                     ActiveReq& a = active[0];
                     const bool can_mtp = use_mtp && a.mtp_valid;
                     if (a.pos + 2 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
-                    if (a.pos + 17 >= a.cap && a.cap < E.ctx) {
+                    if (a.pos - a.sh_len + 17 >= a.cap && a.cap < E.ctx - a.sh_len) {
                         const int hr = std::min(4096, std::max(128, a.max_new - a.produced + 64));
-                        a.cap = std::min(E.ctx, align_cap(a.pos + hr));
-                        a.bottom = kv_pool_top - (size_t) a.cap * (size_t) E.kv_tok;
+                        a.cap = std::min(E.ctx - a.sh_len, align_cap(a.pos - a.sh_len + hr));
+                        a.bottom = a.kv_top - (size_t) a.cap * (size_t) E.kv_tok;
                     }
+                    sync_kv_top();
                     E.pos = a.pos; E.spos = a.spos;
                     E.lthr = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
 
@@ -1048,14 +1478,15 @@ int serve(Engine& E, int win) {
                 } else {
                     // True parallel batched decode (B = 2..max_batch): 1 token per active agent simultaneously!
                     const int B = (int) active.size();
-                    // Check if any slot needs KV cap growth before stepping
+                    // Check if any slot needs private KV cap growth before stepping
                     bool need_repack = false;
                     std::vector<int> caps(B);
                     for (int i = 0; i < B; ++i) {
                         caps[i] = active[(size_t) i].cap;
-                        if (active[(size_t) i].pos + 2 >= caps[i]) {
+                        const int priv_i = active[(size_t) i].pos - active[(size_t) i].sh_len;
+                        if (priv_i + 2 >= caps[i]) {
                             const int hr = std::min(4096, std::max(128, active[(size_t) i].max_new - active[(size_t) i].produced + 64));
-                            caps[i] = std::min(E.ctx, align_cap(active[(size_t) i].pos + hr));
+                            caps[i] = std::min(E.ctx - active[(size_t) i].sh_len, align_cap(priv_i + hr));
                             need_repack = true;
                         }
                     }
@@ -1066,7 +1497,7 @@ int serve(Engine& E, int win) {
                             // Never step a slot past its reserved KV cap: finish overflowing slot(s) cleanly first
                             bool evicted = false;
                             for (size_t i = active.size(); i-- > 0;) {
-                                if (active[i].pos + 2 >= active[i].cap) {
+                                if (active[i].pos - active[i].sh_len + 2 >= active[i].cap) {
                                     active[i].fin = "length";
                                     finish_slot(i);
                                     evicted = true;
@@ -1086,6 +1517,8 @@ int serve(Engine& E, int win) {
                         bs[i].spos = a.spos;
                         bs[i].kv_base = a.kv_top - (size_t) E.kv_tok;
                         bs[i].gdp_base = a.gdp_base;
+                        bs[i].sh_base = a.sh_base;
+                        bs[i].sh_len = a.sh_len;
                         const float lt = a.sp.temp > 0.f ? a.sp.temp * std::log(std::max(a.sp.min_p, 1e-4f)) : 0.f;
                         if (lt < min_lthr) min_lthr = lt;
                     }
@@ -1115,6 +1548,8 @@ int serve(Engine& E, int win) {
             continue;
         }
         if (line.rfind("GEN ", 0) != 0) { printf("ERR unknown command\n"); fflush(stdout); continue; }
+        pfx_ckpts.clear();
+        E.set_kv_top(kv_pool_top);
         std::istringstream ss(line.substr(4));
         std::string w;
         int max_new = 0;
