@@ -558,7 +558,7 @@ __global__ void k_qx(const float* __restrict__ x, int ldx, int cols, int8_t* __r
     float m = fabsf(v);
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    q[(size_t) t * cols + b * 32 + l] = (int8_t) __float2int_rn(m > 0.f ? v * (127.f / m) : 0.f);
+    q[(size_t) t * cols + b * 32 + l] = (int8_t) __float2int_rn(m > 1e-30f ? v * (127.f / m) : 0.f);
     if (l == 0) d[(size_t) t * nb + b] = m / 127.f;
 }
 /// NC_GEMM8: the same tiles in integers.  Per half-superblock (32 columns): x is quantized per token to int8 (absmax /
@@ -619,7 +619,7 @@ __global__ void __launch_bounds__(256) k_gemm8(const uint32_t* __restrict__ W, c
 #pragma unroll
                 for (int q = 0; q < 16; ++q) m = fmaxf(m, fabsf(v[q]));
                 m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-                const float id = m > 0.f ? 127.f / m : 0.f;
+                const float id = m > 1e-30f ? 127.f / m : 0.f;
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int a = __float2int_rn(v[4 * q] * id), b = __float2int_rn(v[4 * q + 1] * id), c = __float2int_rn(v[4 * q + 2] * id), d = __float2int_rn(v[4 * q + 3] * id);

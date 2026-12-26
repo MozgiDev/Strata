@@ -640,16 +640,19 @@ int serve(Engine& E, int win) {
                     fflush(stdout);
                     return true;
                 }
-                const int new_cap0 = align_cap((int) ids.size() + 4096);
+                const int headroom = std::min(4096, std::max(128, max_new + 64));
+                const int new_cap0 = std::min(E.ctx, align_cap((int) ids.size() + headroom));
                 if (!active.empty()) {
-                    // Check if adding this request fits inside the VRAM pool alongside active slots
+                    // Check exact final VRAM layout (slot 0 keeps max(new_cap0, active[0].cap) when not repacking down)
+                    const int eff_cap0 = std::max(new_cap0, active[0].cap);
+                    const int old0_hr = std::min(2048, std::max(128, active[0].max_new - active[0].produced + 64));
+                    const int old0_cap = std::min(E.ctx, std::max(active[0].cap, align_cap(active[0].pos + old0_hr)));
                     std::vector<int> want_caps;
-                    want_caps.push_back(new_cap0);
+                    want_caps.push_back(eff_cap0);
                     for (size_t i = 1; i < active.size(); ++i) want_caps.push_back(active[i].cap);
-                    want_caps.push_back(std::max(active[0].cap, align_cap(active[0].pos + 2048)));
+                    want_caps.push_back(old0_cap);
                     if (pool_bytes_needed(want_caps) > pool_limit_bytes) return false;   // defer until a slot frees up
                     // Move active[0] to the bottom of the pool so slot 0 is free for fast CUDA-graph prefill!
-                    const int old0_cap = std::max(active[0].cap, align_cap(active[0].pos + 2048));
                     if (new_cap0 > active[0].cap && active.size() > 1) {
                         std::vector<int> caps;
                         caps.push_back(new_cap0);
@@ -826,8 +829,9 @@ int serve(Engine& E, int win) {
                     ActiveReq& a = active[0];
                     const bool can_mtp = use_mtp && a.mtp_valid;
                     if (a.pos + 2 > E.ctx) { a.fin = "length"; finish_slot(0); admit_pending(); continue; }
-                    if (a.pos + 17 >= a.cap) {
-                        a.cap = align_cap(a.pos + 4096);
+                    if (a.pos + 17 >= a.cap && a.cap < E.ctx) {
+                        const int hr = std::min(4096, std::max(128, a.max_new - a.produced + 64));
+                        a.cap = std::min(E.ctx, align_cap(a.pos + hr));
                         a.bottom = kv_pool_top - (size_t) a.cap * (size_t) E.kv_tok;
                     }
                     E.pos = a.pos; E.spos = a.spos;
@@ -1015,7 +1019,8 @@ int serve(Engine& E, int win) {
                     for (int i = 0; i < B; ++i) {
                         caps[i] = active[(size_t) i].cap;
                         if (active[(size_t) i].pos + 2 >= caps[i]) {
-                            caps[i] = align_cap(active[(size_t) i].pos + 4096);
+                            const int hr = std::min(4096, std::max(128, active[(size_t) i].max_new - active[(size_t) i].produced + 64));
+                            caps[i] = std::min(E.ctx, align_cap(active[(size_t) i].pos + hr));
                             need_repack = true;
                         }
                     }

@@ -2191,7 +2191,7 @@ __device__ __forceinline__ void store_hu8(float v, uint8_t* __restrict__ hq, flo
     float m = v;
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const float inv = m > 0.f ? 255.f / m : 0.f;
+    const float inv = m > 1e-30f ? 255.f / m : 0.f;
     hq[(size_t) entry * kHid + row] = (uint8_t) __float2int_rn(v * inv);
     if ((threadIdx.x & 31) == 0) hd[(size_t) entry * (kHid / 32) + (row >> 5)] = m * (1.f / 255.f);
 }

@@ -993,7 +993,7 @@ void CpuPool::exact_head(const float* hhid, const int8_t* hhead, const float* hh
     }
     for (int r = 0; r < rows; ++r) {
         const int n = std::min(cnt[r], kcand);
-        float bv = -INFINITY; int bi = 0;
+        float bv = -INFINITY; int bi = n > 0 ? ids[(size_t) r * kcand] : 0;
         for (int i = 0; i < n; ++i) {
             const float v = lgs[(size_t) r * kcand + i];
             const int id = ids[(size_t) r * kcand + i];

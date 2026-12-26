@@ -354,8 +354,8 @@ struct Engine {
         m_init.r[0] = -1.f; m_init.n1 = norm("b40.attention_norm.weight"); m_init.n2 = norm("b40.shortcut_moe_pre_norm.weight");
         m_mix.n1 = norm("b40.ffn_norm.weight"); m_ffn.n1 = norm("mtp_norm.weight");
         mtp_ne = vec("mtp_norm_e.weight"); mtp_nh = vec("mtp_norm_h.weight");
-        // the card's window buffers for the largest window this run uses (--win / NC_WIN, default 512; at most kMaxT)
-        maxT = std::max(16, std::min(kMaxT, maxT > 0 ? maxT : env_int("NC_WIN", 512)));
+        // the card's window buffers for the largest window this run uses (--win / NC_WIN, default 512; multiple of 16, at most kMaxT)
+        maxT = std::max(16, std::min(kMaxT, ((maxT > 0 ? maxT : env_int("NC_WIN", 512)) + 15) & ~15));
         const size_t T = (size_t) maxT;
         gemm8_init(maxT, 12288);   // the int8 GEMM's quantized x: maxT rows of up to 12288 columns (single 2D-grid launch)
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
@@ -816,7 +816,7 @@ struct Engine {
         if (pred && l.mi + 1 < 28 && !env_int("NC_PRED_EARLY", 0)) enqueue_pred(l, T);
         P(15);
         static const bool finup = env_int("NC_FINUP", 0) != 0;   // measured: within noise (the flag relay costs what the launch saved)
-        if (finup && T <= 2 && l.up.B == 8 && l.up.c == kLat) {
+        if (finup && run_up && T <= 2 && l.up.B == 8 && l.up.c == kLat) {
             // the wait, the norm and the latent up product in one kernel (one launch less on the critical path)
             const int groups = (l.up.r + 31) / 32, blocks = groups;   // 8 warps share one row group (KS = 8)
             const size_t sh = std::max((size_t) T * kLat * 4, (size_t) 8 * T * 32 * 4);
