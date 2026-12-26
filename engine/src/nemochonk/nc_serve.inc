@@ -184,7 +184,7 @@ struct SessionCache {
         const size_t gb = gdp_bytes(E), kb = (size_t) pos * (size_t) E.kv_tok;
         if (gb + kb > max_bytes) return;
         for (size_t i = 0; i < items.size(); ++i) {
-            if (items[i].pos <= pos && std::equal(items[i].ids.begin(), items[i].ids.end(), seq.begin())) {
+            if (items[i].pos == pos && std::equal(items[i].ids.begin(), items[i].ids.end(), seq.begin())) {
                 items.erase(items.begin() + (ptrdiff_t) i);
                 break;
             }
@@ -250,16 +250,50 @@ struct SessionCache {
     }
 };
 
-/// Safe D2D copy that handles overlapping VRAM ranges cleanly.
+/// Safe D2D copy that handles overlapping VRAM ranges cleanly with pure chunked D2D (0 host traffic for gap >= 4 KB,
+/// bounded 16 MiB host staging otherwise — never allocates multi-GB host buffers!).
 void safe_d2d(uint8_t* dst, const uint8_t* src, size_t n) {
     if (n == 0 || dst == src) return;
     if (dst + n <= src || src + n <= dst) {
         CK(cudaMemcpy(dst, src, n, cudaMemcpyDeviceToDevice));
         return;
     }
-    std::vector<uint8_t> tmp(n);
-    CK(cudaMemcpy(tmp.data(), src, n, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(dst, tmp.data(), n, cudaMemcpyHostToDevice));
+    if (dst < src) {
+        const size_t gap = (size_t) (src - dst);
+        if (gap >= 4096) {
+            for (size_t off = 0; off < n; off += gap) {
+                const size_t len = std::min(gap, n - off);
+                CK(cudaMemcpy(dst + off, src + off, len, cudaMemcpyDeviceToDevice));
+            }
+            return;
+        }
+    } else {
+        const size_t gap = (size_t) (dst - src);
+        if (gap >= 4096) {
+            for (size_t rem = n; rem > 0;) {
+                const size_t len = std::min(gap, rem);
+                rem -= len;
+                CK(cudaMemcpy(dst + rem, src + rem, len, cudaMemcpyDeviceToDevice));
+            }
+            return;
+        }
+    }
+    static constexpr size_t kChunk = 16u << 20;
+    std::vector<uint8_t> tmp(std::min(n, kChunk));
+    if (dst < src) {
+        for (size_t off = 0; off < n; off += tmp.size()) {
+            const size_t len = std::min(tmp.size(), n - off);
+            CK(cudaMemcpy(tmp.data(), src + off, len, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(dst + off, tmp.data(), len, cudaMemcpyHostToDevice));
+        }
+    } else {
+        for (size_t rem = n; rem > 0;) {
+            const size_t len = std::min(tmp.size(), rem);
+            rem -= len;
+            CK(cudaMemcpy(tmp.data(), src + rem, len, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(dst + rem, tmp.data(), len, cudaMemcpyHostToDevice));
+        }
+    }
 }
 void gdp_from_live(Engine& E, uint8_t* dst_vram) {
     for (auto& l : E.L) {
@@ -472,7 +506,7 @@ int serve(Engine& E, int win) {
     printf("READY %d %d %d %.0f\n", E.ctx, E.slots, E.n_moe * kExperts, (double) E.slots * kRec / 1048576.0);   // context, expert slots in VRAM, experts, their MiB
     fflush(stdout);
     const bool use_mtp = env_int("NC_MTP", 1) != 0;
-    const int max_batch = E.kv_elastic ? std::max(1, std::min(Engine::kMaxBatch, env_int("NC_MAX_BATCH", 4))) : 1;
+    const int max_batch = E.kv_elastic ? std::max(1, std::min(Engine::kMaxBatch, env_int("NC_MAX_BATCH", 8))) : 1;
     const size_t gdp_aligned = (SessionCache::gdp_bytes(E) + 255) & ~(size_t) 255;
     uint8_t* const kv_pool_top = E.pool + (size_t) E.slots * kRec;
     const size_t pool_limit_bytes = (size_t) std::max(0, E.slots - env_int("NC_KV_KEEP_SLOTS", 64)) * kRec;
@@ -587,7 +621,8 @@ int serve(Engine& E, int win) {
                     active.clear();
                     return;
                 }
-                scache.save_from(E, r.ids, r.pos, r.spos, r.gdp_base, r.kv_top);
+                static const bool batch_save = env_int("NC_BATCH_SAVE", 0) != 0;
+                if (batch_save) scache.save_from(E, r.ids, r.pos, r.spos, r.gdp_base, r.kv_top);
                 if (idx == 0) {
                     // Promote the bottom-most slot into slot 0 (zero sliding of middle slots!)
                     ActiveReq prom = std::move(active.back());

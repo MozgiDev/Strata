@@ -109,6 +109,10 @@ __global__ void k_ctl_n(const Ctl* h, Ctl* d, int n) {
     const int tot = n * (int) (sizeof(Ctl) / 4);
     for (int i = threadIdx.x; i < tot; i += blockDim.x) ((int*) d)[i] = ((const volatile int*) h)[i];
 }
+__global__ void k_ctl_bp(const BatchPtrs* h, BatchPtrs* d) {
+    constexpr int tot = (int) (sizeof(BatchPtrs) / 4);
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) ((int*) d)[i] = ((const volatile int*) h)[i];
+}
 __global__ void k_zero64(unsigned long long* p, int n) { if (threadIdx.x < n) p[threadIdx.x] = 0ull; }
 __global__ void k_put64(const unsigned long long* d, unsigned long long* h, int n) {
     if (threadIdx.x < n) *(volatile unsigned long long*) (h + threadIdx.x) = d[threadIdx.x];
@@ -142,17 +146,21 @@ struct Engine {
     int *ent_slot, *sel, *cand_cnt = nullptr, *cand_cnt_d = nullptr; HostCand* HC = nullptr; HostCand* HCd = nullptr;   // HCd: the draft head's candidates
     float *xn = nullptr, *iqv = nullptr, *isc = nullptr, *isc_dyn = nullptr; bool lng = false, isc16 = false;   // the indexer, in graphs for more than kTopAtt keys
     unsigned long long* best;
-    static constexpr int kMaxBatch = 4;
+    static constexpr int kMaxBatch = nemochonk::kMaxBatch;
     static constexpr size_t kGdpS = sizeof(float) * kHeads * kVd * kKd;
     static constexpr size_t kGdpR = sizeof(float) * kRing * kRaw;
     static constexpr size_t kGdpQ = sizeof(float) * kRing * kQkvRow;
     static constexpr size_t kGdpLayer = kGdpS + kGdpR + kGdpQ;
     struct BatchSlot {
         int pos = 0, spos = 0;
-        uint8_t* kv_base = nullptr;     // position-0 base pointer (kv_top - kv_tok when kv_elastic)
+        uint8_t* kv_base = nullptr;     // position-0 private base pointer (kv_top - kv_tok when kv_elastic)
         uint8_t* gdp_base = nullptr;    // nullptr for slot 0 (uses l.S/raw/qkv directly), else [n_gdp x kGdpLayer]
+        uint8_t* sh_base = nullptr;     // optional shared read-only prefix KV base (pos 0..sh_len-1)
+        int sh_len = 0;                 // number of shared prefix tokens (0 = none)
     };
     Ctl *C, *hC, *C_b = nullptr, *hC_b = nullptr;
+    BatchPtrs *BP = nullptr, *hBP = nullptr;
+    std::map<int, cudaGraphExec_t> batch_seg_graphs;
     int16_t *slot_tab, *hslot;              // [29][512]
     uint8_t* pool = nullptr;
     // the keys of the MQA layers (nc_kernels.cuh, c_kvs): kv_elastic puts them at the top of the expert pool, where they
@@ -417,9 +425,9 @@ struct Engine {
         logits = (float*) scratch;
         ent_w = dev<float>(kEnt);
         cand_cnt = dev<int>(kHeadRows); HC = pin<HostCand>(1); cand_cnt_d = dev<int>(kHeadRows); HCd = pin<HostCand>(1); ent_exp = dev<int>(kEnt);
-        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_slot = dev<int>(kEnt); grp_cnt = dev<int>(1); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1); C_b = dev<Ctl>(kMaxBatch);
+        ent_slot = dev<int>(kEnt); grp_n = dev<int>(kEnt); grp_e = dev<int>((size_t) kEnt * kGrpMax); grp_slot = dev<int>(kEnt); grp_cnt = dev<int>(1); grp_ord = dev<int>(kEnt); grp_rk = dev<int>(kEnt); sel = dev<int>((size_t) kHeadRows * kTopAtt); best = dev<unsigned long long>(kHeadRows); C = dev<Ctl>(1); C_b = dev<Ctl>(kMaxBatch); BP = dev<BatchPtrs>(1);
         slot_tab = dev<int16_t>((size_t) n_moe * kExperts); hslot = pin<int16_t>((size_t) n_moe * kExperts);
-        hC = pin<Ctl>(1); hC_b = pin<Ctl>(kMaxBatch); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
+        hC = pin<Ctl>(1); hC_b = pin<Ctl>(kMaxBatch); hBP = pin<BatchPtrs>(1); HO = pin<HostOut>((size_t) n_moe); HI = pin<HostIn>((size_t) n_moe);
         pf_n = std::min(kPred, env_int("NC_PF", 0));
         pred = env_int("NC_PRED", 0) || pf_n > 0;
         if (pred) { HP = pin<HostPred>((size_t) n_moe); rt2 = dev<float>(T * 1280); }
@@ -487,6 +495,8 @@ struct Engine {
         graphs.clear();
         for (auto& kv_g : seg_graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
         seg_graphs.clear();
+        for (auto& kv_g : batch_seg_graphs) if (kv_g.second) cudaGraphExecDestroy(kv_g.second);
+        batch_seg_graphs.clear();
         if (isc_dyn) { cudaFree(isc_dyn); isc_dyn = nullptr; }
         const size_t el_bytes = isc16 ? 2 : 4;
         isc_dyn = (float*) dev<uint8_t>((size_t) kHeadRows * nc * el_bytes, false);
@@ -1250,70 +1260,89 @@ struct Engine {
         spos = commit ? pos + T : pos; ++n_steps;
         t_trunk += ms_since(s0);
     }
-    /// Batched decode mixer for B concurrent agents (1 token per slot): dense projections run ONCE for all B rows,
-    /// while recurrent GDP states and MQA KV caches are addressed per slot without modifying any CUDA kernel.
-    void mixer_batch(Layer& l, const float* x, int B, const BatchSlot* bs) {
+    /// Batched decode mixer for B concurrent agents (1 token per slot): 100% graph-capturable (all per-slot pointers
+    /// live in device table BP), using k_scan2_b<4>, batched k_iscore4q_b + k_topsel_b, and shared-prefix-ready k_att1q_b.
+    void mixer_batch(Layer& l, const float* x, int B, bool any_lng) {
         if (l.mix == 'M') {
             gv(l.in, 0, x, kDim, rawlin, kRaw, B);
-            BatchGdpPtrs bp{};
-            for (int i = 0; i < B; ++i) {
-                if (bs[i].gdp_base) {
-                    uint8_t* g = bs[i].gdp_base + (size_t) l.gi * kGdpLayer;
-                    bp.S[i] = (float*) g;
-                    bp.R[i] = (float*) (g + kGdpS);
-                    bp.Q[i] = (float*) (g + kGdpS + kGdpR);
-                } else {
-                    bp.S[i] = l.S; bp.R[i] = l.raw; bp.Q[i] = l.qkv;
-                }
+            k_conv_b<<<B * kHeads, 128, 0, st>>>(BP, l.gi, rawlin, l.conv, l.alog, l.dtb, C_b);
+            static const int sc2d = env_int("NC_SCAN2_DEC", 4);
+            if (sc2d == 4) {
+                k_scan2_b<4><<<B * kHeads * (kVd / 4), 32, 0, st>>>(BP, l.gi, rawlin, C_b, att);
+                k_scan_norm<<<B * kHeads, 64, 0, st>>>(att, l.onorm);
+            } else {
+                k_scan_b<<<B * kHeads, 256, 0, st>>>(BP, l.gi, rawlin, l.onorm, C_b, att);
             }
-            k_conv_b<<<B * kHeads, 128, 0, st>>>(bp, rawlin, l.conv, l.alog, l.dtb, C_b);
-            k_scan_b<<<B * kHeads, 256, 0, st>>>(bp, rawlin, l.onorm, C_b, att);
             gv(l.out, 0, att, 1536, mix, kDim, B);
         } else {
             gv(l.in, 0, x, kDim, mq, kMqaRows, B);
-            bool any_lng = false;
-            for (int i = 0; i < B; ++i) any_lng |= (bs[i].pos + 1 > kTopAtt);
+            k_kvput_b<<<B, 128, 0, st>>>(mq, kMqaRows, l.ikn, l.ikb, C_b, BP, l.ai);
             if (any_lng) {
                 k_ln<<<B, 256, 0, st>>>(x, l.iqn, l.iqb, xn);
                 gv(l.iq, 0, xn, kDim, iqv, 512, B);
+                k_iscore4q_b<<<B * kIs4Blocks, 256, 0, st>>>(iqv, mq, kMqaRows, BP, l.ai, C_b, isc, isc_cap);
+                k_topsel_b<<<B, 1024, 0, st>>>(isc, C_b, isc_cap, sel);
             }
-            const long long kv_row = kv8 ? kKv8Row : 1280;
-            static const bool it16 = env_int("NC_IDX16", 1) != 0 || kv8;
-            static const bool idxq = env_int("NC_IDXQ", 1) != 0;
-            static const int asub = env_int("NC_ATT_SUB", 4);
-            static const bool attq = env_int("NC_ATTQ", 1) != 0;
-            BatchKvPtrs kp{};
-            for (int i = 0; i < B; ++i) kp.base[i] = bs[i].kv_base + (size_t) l.ai * kv_row;
-            k_kvput_b<<<B, 128, 0, st>>>(mq, kMqaRows, l.ikn, l.ikb, C_b, kp);
-            for (int i = 0; i < B; ++i) {
-                if (bs[i].pos + 1 > kTopAtt) {
-                    __half* IKi = (__half*) (kp.base[i] + (kv8 ? 512 : 1024));
-                    if (isc16) {
-                        k_iscore4q<1, true><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                        k_topsel16<<<1, 1024, 0, st>>>((const uint16_t*) isc, C_b + i, isc_cap, sel + (size_t) i * kTopAtt, 0);
-                    } else {
-                        if (it16 && kv8 && idxq) k_iscore4q<1, false><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                        else if (it16) k_iscore4<1><<<kIs4Blocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                        else k_iscore<<<kIdxBlocks, 256, 0, st>>>(iqv + (size_t) i * 512, mq + (size_t) i * kMqaRows, kMqaRows, IKi, C_b + i, isc, isc_cap, 0);
-                        k_topsel<<<1, 1024, 0, st>>>(isc, C_b + i, isc_cap, sel + (size_t) i * kTopAtt, 0);
-                    }
-                }
-            }
-            if (asub == 4 && attq && kv8) {
-                k_att1q_b<4><<<B * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq, kMqaRows, kp, sel, C_b, part);
-                k_att2_b<<<B * 16, 256, 0, st>>>(part, C_b, att, 4 * kAttChunk);
-            } else {
-                for (int i = 0; i < B; ++i) {
-                    uint8_t* kb = kp.base[i];
-                    __half* Ki = (__half*) kb;
-                    __half* Vi = (__half*) (kb + (kv8 ? 256 : 512));
-                    if (asub == 4) k_att1s<4><<<kTopAtt / (kAttChunk * 4), 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel + (size_t) i * kTopAtt, C_b + i, part, 0);
-                    else k_att1v<<<kAttBlocks, 256, 0, st>>>(mq + (size_t) i * kMqaRows, kMqaRows, Ki, Vi, sel + (size_t) i * kTopAtt, C_b + i, part, 0);
-                    k_att2<<<16, 256, 0, st>>>(part, C_b + i, att + (size_t) i * 4096, 0, (asub == 4 ? 4 : 1) * kAttChunk);
-                }
-            }
+            k_att1q_b<4><<<B * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq, kMqaRows, BP, l.ai, sel, C_b, part);
+            k_att2_b<<<B * 16, 256, 0, st>>>(part, C_b, att, 4 * kAttChunk);
             gv(l.out, 0, att, 4096, mix, kDim, B);
         }
+    }
+    /// Enqueues GPU-only segment `m` (0..n_moe-1) of step_batch(B, any_lng): each segment ends right after k_moe_fin
+    /// (for m < n_moe-1) so CPU serve_moe(m, B) runs between graph launches with zero WDDM AB-BA deadlock risk!
+    void enq_batch_seg(int B, bool any_lng, int m) {
+        const int b_start = m == 0 ? 0 : (moe_block[(size_t) (m - 1)] + 1);
+        const int b_end = m < n_moe - 1 ? moe_block[(size_t) m] : 39;
+        if (m == 0) {
+            k_ctl<<<1, 32, 0, st>>>(hC, C);
+            k_ctl_n<<<1, 32, 0, st>>>(hC_b, C_b, B);
+            k_ctl_bp<<<1, 256, 0, st>>>(hBP, BP);
+            k_wrT<768><<<B, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
+        } else {
+            const int prev = moe_block[(size_t) (m - 1)];
+            Layer& lp = L[(size_t) prev];
+            float* po1 = prev == 39 ? hid : xa;
+            gv(lp.up, 0, z, kLat, up2, kDim, B);
+            k_wrT<768><<<B, 768, 0, st>>>(R, sh, up2, kDim, lp.wr_ffn, po1, xs);
+        }
+        for (int b = b_start; b <= b_end; ++b) {
+            Layer& l = L[(size_t) b];
+            if (l.ffn == 'E') moe_begin(l, B);
+            mixer_batch(l, xa, B, any_lng);
+            float* o1 = b == 39 ? hid : xa;
+            k_wrT<768><<<B, 768, 0, st>>>(R, mix, nullptr, kDim, l.wr_mix, l.ffn ? xf : o1, xs);
+            if (l.ffn == 'E') {
+                moe_end(l, B, false);   // ends at k_moe_fin; gv(up) + k_wrT start segment m + 1
+            } else if (l.ffn == '-') {
+                gv(l.w1, kActReluSq, xf, kDim, h1, 12288, B);
+                gv(l.w2, 0, h1, 12288, sh, kDim, B);
+                k_wrT<768><<<B, 768, 0, st>>>(R, sh, nullptr, kDim, l.wr_ffn, o1, xs);
+            }
+        }
+        if (m == n_moe - 1) enqueue_head(hid, B);
+    }
+    void prepare_batch_segs(int B, bool any_lng) {
+        if (!env_int("NC_GRAPH", 1) || !kv8) return;
+        const int base = (B << 9) | ((any_lng ? 1 : 0) << 8);
+        if (batch_seg_graphs.count(base)) return;
+        for (int m = 0; m < n_moe; ++m) {
+            auto& g = batch_seg_graphs[base + m];
+            if (g) continue;
+            cudaGraph_t gr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+            enq_batch_seg(B, any_lng, m);
+            CK(cudaStreamEndCapture(st, &gr));
+            const cudaError_t err = cudaGraphInstantiate(&g, gr, nullptr, nullptr, 0);
+            CK(cudaGraphDestroy(gr));
+            if (err != cudaSuccess) { g = nullptr; cudaGetLastError(); break; }
+        }
+    }
+    void launch_batch_seg(int B, bool any_lng, int m) {
+        if (!env_int("NC_GRAPH", 1) || !kv8) { enq_batch_seg(B, any_lng, m); cudaStreamQuery(st); return; }
+        const int key = (B << 9) | ((any_lng ? 1 : 0) << 8) | m;
+        const auto it = batch_seg_graphs.find(key);
+        if (it == batch_seg_graphs.end() || !it->second) { enq_batch_seg(B, any_lng, m); cudaStreamQuery(st); return; }
+        CK(cudaGraphLaunch(it->second, st)); cudaStreamQuery(st);
     }
     /// One batched decode step for B concurrent agents (1 token each, committed into each slot's state).
     void step_batch(const int* tok, int B, const BatchSlot* bs) {
@@ -1322,12 +1351,39 @@ struct Engine {
         head_off = 0;
         hC->pos = bs[0].pos; hC->spos = bs[0].spos; hC->seq = ++seq; hC->lthr = lthr; hC->commit = 1; up_at_step = n_up;
         int max_pos = 0;
+        bool any_lng = false;
         for (int i = 0; i < B; ++i) {
             hC_b[i].pos = bs[i].pos; hC_b[i].spos = bs[i].spos; hC_b[i].seq = seq; hC_b[i].lthr = lthr; hC_b[i].commit = 1;
             if (bs[i].pos > max_pos) max_pos = bs[i].pos;
+            if (bs[i].pos + 1 > kTopAtt) any_lng = true;
+        }
+        const long long kv_row = kv8 ? kKv8Row : 1280;
+        for (size_t b = 0; b < 40; ++b) {
+            const Layer& l = L[b];
+            if (l.mix == 'M') {
+                BatchGdpPtrs& bp = hBP->gdp[l.gi];
+                for (int i = 0; i < B; ++i) {
+                    if (bs[i].gdp_base) {
+                        uint8_t* g = bs[i].gdp_base + (size_t) l.gi * kGdpLayer;
+                        bp.S[i] = (float*) g;
+                        bp.R[i] = (float*) (g + kGdpS);
+                        bp.Q[i] = (float*) (g + kGdpS + kGdpR);
+                    } else {
+                        bp.S[i] = l.S; bp.R[i] = l.raw; bp.Q[i] = l.qkv;
+                    }
+                }
+            } else {
+                BatchKvPtrs& kp = hBP->kv[l.ai];
+                for (int i = 0; i < B; ++i) {
+                    kp.base[i] = bs[i].kv_base + (size_t) l.ai * kv_row;
+                    kp.sh_base[i] = bs[i].sh_base ? (bs[i].sh_base + (size_t) l.ai * kv_row) : nullptr;
+                    kp.sh_len[i] = bs[i].sh_len;
+                }
+            }
         }
         put_emb(tok, B);
         ensure_isc(max_pos + 1);
+        prepare_batch_segs(B, any_lng);
         if (dyn_up && slots) {
             CK(cudaEventRecord(ev_up, cp));
             CK(cudaStreamWaitEvent(st, ev_up, 0));
@@ -1338,31 +1394,11 @@ struct Engine {
             CK(cudaStreamWaitEvent(st, ev_up, 0));
             tab_dirty = false;
         }
-        k_ctl<<<1, 32, 0, st>>>(hC, C);
-        k_ctl_n<<<1, 32, 0, st>>>(hC_b, C_b, B);
-        k_wrT<768><<<B, 768, 0, st>>>(R, hemb, nullptr, kDim, wr_init, xa, xs);
-        for (int b = 0; b < 40; ++b) {
-            Layer& l = L[(size_t) b];
-            if (l.ffn == 'E') moe_begin(l, B);
-            mixer_batch(l, xa, B, bs);
-            float* o1 = b == 39 ? hid : xa;
-            k_wrT<768><<<B, 768, 0, st>>>(R, mix, nullptr, kDim, l.wr_mix, l.ffn ? xf : o1, xs);
-            if (l.ffn == 'E') {
-                // Launch up through k_moe_fin, kick stream, serve CPU experts (unblocking k_moe_fin) BEFORE
-                // launching gv(l.up) + k_wrT so WDDM can never block a kernel launch behind an unserved k_moe_fin!
-                moe_end(l, B, false);
-                cudaStreamQuery(st);
-                serve_moe(l.mi, B);
-                gv(l.up, 0, z, kLat, up2, kDim, B);
-                k_wrT<768><<<B, 768, 0, st>>>(R, sh, up2, kDim, l.wr_ffn, o1, xs);
-            } else if (l.ffn == '-') {
-                gv(l.w1, kActReluSq, xf, kDim, h1, 12288, B);
-                gv(l.w2, 0, h1, 12288, sh, kDim, B);
-                k_wrT<768><<<B, 768, 0, st>>>(R, sh, nullptr, kDim, l.wr_ffn, o1, xs);
-            }
+        for (int m = 0; m < n_moe - 1; ++m) {
+            launch_batch_seg(B, any_lng, m);
+            serve_moe(m, B);
         }
-        enqueue_head(hid, B);
-        cudaStreamQuery(st);
+        launch_batch_seg(B, any_lng, n_moe - 1);
         if (dyn_up && slots) {
             const auto f0 = Clock::now();
             static const int early = env_int("NC_UP_EARLY", 0);

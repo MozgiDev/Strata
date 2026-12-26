@@ -508,9 +508,10 @@ class Service:
             if abort_check and (gen["n"] & 15) == 0 and abort_check():
                 state["stop"] = True
 
+        max_b = int(self.cfg.get("env", {}).get("NC_MAX_BATCH", 8))
         with self.live_lock:
             self.active_reqs += 1
-            live["queued"] = max(0, self.active_reqs - 4)
+            live["queued"] = max(0, self.active_reqs - max_b)
             if self.active_reqs == 1:
                 live.update(state="reading", prompt_tokens=len(ids), prompt_total=len(ids), prompt_read=0, max_tokens=max_new,
                             generated=0, started=t0, tok_s=None, tok_s_mean=None, prefill_tok_s_mean=None)
@@ -519,7 +520,7 @@ class Service:
         finally:
             with self.live_lock:
                 self.active_reqs -= 1
-                live["queued"] = max(0, self.active_reqs - 4)
+                live["queued"] = max(0, self.active_reqs - max_b)
                 if self.active_reqs <= 0:
                     self.active_reqs = 0
                     live["state"] = "idle"
