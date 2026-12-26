@@ -681,19 +681,24 @@ __global__ void __launch_bounds__(256) k_iscore4q(const float* __restrict__ iq, 
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
-            const float4* x = (const float4*) (iq + (size_t) r * 512 + h * 128 + l * 8);
-            const float4 a = x[0], b = x[1];
-            float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
-                            fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+            int q0 = 0, q1 = 0;
+            float wr = 0.f;
+            if (half == 0) {
+                const float4* x = (const float4*) (iq + (size_t) r * 512 + h * 128 + l * 8);
+                const float4 a = __ldg(x), b = __ldg(x + 1);
+                float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                                fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
 #pragma unroll
-            for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-            const float inv = m > 0.f ? 127.f / m : 0.f;
-            const int q0 = (__float2int_rn(a.x * inv) & 0xff) | ((__float2int_rn(a.y * inv) & 0xff) << 8)
-                         | ((__float2int_rn(a.z * inv) & 0xff) << 16) | ((__float2int_rn(a.w * inv) & 0xff) << 24);
-            const int q1 = (__float2int_rn(b.x * inv) & 0xff) | ((__float2int_rn(b.y * inv) & 0xff) << 8)
-                         | ((__float2int_rn(b.z * inv) & 0xff) << 16) | ((__float2int_rn(b.w * inv) & 0xff) << 24);
-            qq[r][h] = make_int2(q0, q1);
-            w[r][h] = mq[(size_t) r * ldr + 4736 + h] * 0.044194173824159216f * (m * (1.f / 127.f));
+                for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0x0000ffffu, m, o));
+                const float inv = m > 1e-30f ? 127.f / m : 0.f;
+                q0 = (__float2int_rn(a.x * inv) & 0xff) | ((__float2int_rn(a.y * inv) & 0xff) << 8)
+                   | ((__float2int_rn(a.z * inv) & 0xff) << 16) | ((__float2int_rn(a.w * inv) & 0xff) << 24);
+                q1 = (__float2int_rn(b.x * inv) & 0xff) | ((__float2int_rn(b.y * inv) & 0xff) << 8)
+                   | ((__float2int_rn(b.z * inv) & 0xff) << 16) | ((__float2int_rn(b.w * inv) & 0xff) << 24);
+                wr = __ldg(mq + (size_t) r * ldr + 4736 + h) * 0.044194173824159216f * (m * (1.f / 127.f));
+            }
+            qq[r][h] = make_int2(__shfl_sync(0xffffffffu, q0, l), __shfl_sync(0xffffffffu, q1, l));
+            w[r][h] = __shfl_sync(0xffffffffu, wr, l);
         }
     for (int base = (blockIdx.x * 8 + warp) * 2; base < nkmax; base += gridDim.x * 16) {
         const int n = base + half;
@@ -810,7 +815,7 @@ __global__ void __launch_bounds__(256) k_iscore16q(const float* __restrict__ iq,
         const float* q = iq + (size_t) r * 512 + h * 128;
         float m = 0.f;
         if (r < n) for (int d = 0; d < 128; ++d) m = fmaxf(m, fabsf(q[d]));
-        const float inv = m > 0.f ? 127.f / m : 0.f;
+        const float inv = m > 1e-30f ? 127.f / m : 0.f;
         int* dst = (int*) qs4;
         for (int c = 0; c < 32; ++c) {
             int v = 0;
@@ -1412,7 +1417,7 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
         for (int j = 0; j < 16; ++j) { v[j] = q[j]; m = fmaxf(m, fabsf(v[j])); }
 #pragma unroll
         for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        const float inv = m > 0.f ? 127.f / m : 0.f;
+        const float inv = m > 1e-30f ? 127.f / m : 0.f;
 #pragma unroll
         for (int wd = 0; wd < 4; ++wd) {
             int x = 0;
@@ -1468,8 +1473,8 @@ __global__ void __launch_bounds__(256) k_att1q(const float* __restrict__ qr, int
             float pma = pa, pmb = pb;
 #pragma unroll
             for (int d = 16; d; d >>= 1) { pma = fmaxf(pma, __shfl_xor_sync(0xffffffffu, pma, d)); pmb = fmaxf(pmb, __shfl_xor_sync(0xffffffffu, pmb, d)); }
-            uint32_t qa8 = (uint32_t) __float2int_rn(pma > 0.f ? pa * (255.f / pma) : 0.f);
-            uint32_t qb8 = (uint32_t) __float2int_rn(pmb > 0.f ? pb * (255.f / pmb) : 0.f);
+            uint32_t qa8 = (uint32_t) __float2int_rn(pma > 1e-30f ? pa * (255.f / pma) : 0.f);
+            uint32_t qb8 = (uint32_t) __float2int_rn(pmb > 1e-30f ? pb * (255.f / pmb) : 0.f);
             qa8 |= __shfl_down_sync(0xffffffffu, qa8, 1) << 8;
             qa8 |= __shfl_down_sync(0xffffffffu, qa8, 2) << 16;
             qb8 |= __shfl_down_sync(0xffffffffu, qb8, 1) << 8;
@@ -1510,22 +1515,33 @@ __global__ void k_kvzero(__half* __restrict__ K, const Ctl* C, int bytes) {
     int8_t* p = (int8_t*) K + (long long) (C->pos + blockIdx.x) * c_kvs * (c_kv8 ? 1 : 2);
     for (int i = threadIdx.x; i < bytes / 4; i += blockDim.x) ((int*) p)[i] = 0;
 }
-/// Joins the chunks: o[16 * 256].  One block per head, 256 threads.
+/// Joins the chunks: o[16 * 256].  One block per head, 256 threads (warp 0 computes expf/norm once in smem).
 __global__ void k_att2(const float* __restrict__ parts, const Ctl* C, float* __restrict__ os, int t0 = 0, int per = kAttChunk) {
     const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;
     const int nc = (min(C->pos + t0 + t + 1, kTopAtt) + per - 1) / per;
-    const float* part = parts + (size_t) t * kAttBlocks * kAttPart;
+    const float* part = parts + (size_t) t * kAttBlocks * kAttPart + h * 258;
     float* o = os + (size_t) t * 4096;
-    float m = -INFINITY;
-    for (int c = 0; c < nc; ++c) m = fmaxf(m, part[(size_t) c * kAttPart + h * 258]);
-    float tot = 0.f, v = 0.f;
-    for (int c = 0; c < nc; ++c) {
-        const float* p = part + (size_t) c * kAttPart + h * 258;
-        const float e = expf(p[0] - m);
-        tot += e * p[1];
-        v += e * p[2 + i];
+    __shared__ float w[kAttBlocks];
+    if (i < 32) {
+        float m = -INFINITY;
+        for (int c = i; c < nc; c += 32) m = fmaxf(m, part[(size_t) c * kAttPart]);
+#pragma unroll
+        for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
+        float tot = 0.f;
+        for (int c = i; c < nc; c += 32) {
+            const float* p = part + (size_t) c * kAttPart;
+            const float e = expf(p[0] - m);
+            w[c] = e;
+            tot += e * p[1];
+        }
+        tot = warp_sum(tot);
+        const float inv = tot > 0.f ? 1.f / tot : 0.f;
+        for (int c = i; c < nc; c += 32) w[c] *= inv;
     }
-    o[h * 256 + i] = v / tot;
+    __syncthreads();
+    float v = 0.f;
+    for (int c = 0; c < nc; ++c) v = fmaf(w[c], part[(size_t) c * kAttPart + 2 + i], v);
+    o[h * 256 + i] = v;
 }
 /// Parallel batched k_att1q<4> for B concurrent decode slots (kv8=true): grid = B * NB (B * 16 blocks).
 template <int SUB>
@@ -1552,7 +1568,7 @@ __global__ void __launch_bounds__(256) k_att1q_b(const float* __restrict__ qr, i
         for (int j = 0; j < 16; ++j) { v[j] = q[j]; m = fmaxf(m, fabsf(v[j])); }
 #pragma unroll
         for (int o = 8; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        const float inv = m > 0.f ? 127.f / m : 0.f;
+        const float inv = m > 1e-30f ? 127.f / m : 0.f;
 #pragma unroll
         for (int wd = 0; wd < 4; ++wd) {
             int x = 0;
@@ -1608,8 +1624,8 @@ __global__ void __launch_bounds__(256) k_att1q_b(const float* __restrict__ qr, i
             float pma = pa, pmb = pb;
 #pragma unroll
             for (int d = 16; d; d >>= 1) { pma = fmaxf(pma, __shfl_xor_sync(0xffffffffu, pma, d)); pmb = fmaxf(pmb, __shfl_xor_sync(0xffffffffu, pmb, d)); }
-            uint32_t qa8 = (uint32_t) __float2int_rn(pma > 0.f ? pa * (255.f / pma) : 0.f);
-            uint32_t qb8 = (uint32_t) __float2int_rn(pmb > 0.f ? pb * (255.f / pmb) : 0.f);
+            uint32_t qa8 = (uint32_t) __float2int_rn(pma > 1e-30f ? pa * (255.f / pma) : 0.f);
+            uint32_t qb8 = (uint32_t) __float2int_rn(pmb > 1e-30f ? pb * (255.f / pmb) : 0.f);
             qa8 |= __shfl_down_sync(0xffffffffu, qa8, 1) << 8;
             qa8 |= __shfl_down_sync(0xffffffffu, qa8, 2) << 16;
             qb8 |= __shfl_down_sync(0xffffffffu, qb8, 1) << 8;
@@ -1645,22 +1661,33 @@ __global__ void __launch_bounds__(256) k_att1q_b(const float* __restrict__ qr, i
 #pragma unroll
     for (int h = 0; h < 16; ++h) o[h * 258 + 2 + id] = acc[h];
 }
-/// Parallel batched k_att2 for B concurrent decode slots: grid = B * 16, 256 threads.
+/// Parallel batched k_att2 for B concurrent decode slots: grid = B * 16, 256 threads (warp 0 computes expf/norm once in smem).
 __global__ void k_att2_b(const float* __restrict__ parts, const Ctl* C_b, float* __restrict__ os, int per = kAttChunk) {
     const int h = blockIdx.x % 16, t = blockIdx.x / 16, i = threadIdx.x;
     const int nc = (min(C_b[t].pos + 1, kTopAtt) + per - 1) / per;
-    const float* part = parts + (size_t) t * kAttBlocks * kAttPart;
+    const float* part = parts + (size_t) t * kAttBlocks * kAttPart + h * 258;
     float* o = os + (size_t) t * 4096;
-    float m = -INFINITY;
-    for (int c = 0; c < nc; ++c) m = fmaxf(m, part[(size_t) c * kAttPart + h * 258]);
-    float tot = 0.f, v = 0.f;
-    for (int c = 0; c < nc; ++c) {
-        const float* p = part + (size_t) c * kAttPart + h * 258;
-        const float e = expf(p[0] - m);
-        tot += e * p[1];
-        v += e * p[2 + i];
+    __shared__ float w[kAttBlocks];
+    if (i < 32) {
+        float m = -INFINITY;
+        for (int c = i; c < nc; c += 32) m = fmaxf(m, part[(size_t) c * kAttPart]);
+#pragma unroll
+        for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
+        float tot = 0.f;
+        for (int c = i; c < nc; c += 32) {
+            const float* p = part + (size_t) c * kAttPart;
+            const float e = expf(p[0] - m);
+            w[c] = e;
+            tot += e * p[1];
+        }
+        tot = warp_sum(tot);
+        const float inv = tot > 0.f ? 1.f / tot : 0.f;
+        for (int c = i; c < nc; c += 32) w[c] *= inv;
     }
-    o[h * 256 + i] = v / tot;
+    __syncthreads();
+    float v = 0.f;
+    for (int c = 0; c < nc; ++c) v = fmaf(w[c], part[(size_t) c * kAttPart + 2 + i], v);
+    o[h * 256 + i] = v;
 }
 
 // ---- the latent MoE ----------------------------------------------------------------------------------------------

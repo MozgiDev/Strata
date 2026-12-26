@@ -666,7 +666,8 @@ struct Engine {
             else k_conv<false><<<T * kHeads, 128, 0, st>>>(l.raw, rawlin, l.conv, l.alog, l.dtb, C, qlin);
             P(3);
             static const int sc2e = env_int("NC_SCAN2", 4);   // rows per warp of k_scan2 on windows of more than 4 rows (0: version 1)
-            const int sc2 = T > 4 ? sc2e : 0;
+            static const int sc2d = env_int("NC_SCAN2_DEC", 0);   // rows per warp of k_scan2 on decode windows T <= 4 (0: k_scan)
+            const int sc2 = T > 4 ? sc2e : sc2d;
             const float* qsrc = ring_dir ? nullptr : qlin;
             if (sc2 == 4) { k_scan2<4><<<kHeads * (kVd / 4), 32, 0, st>>>(l.S, l.qkv, qsrc, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
             else if (sc2 == 2) { k_scan2<2><<<kHeads * (kVd / 2), 32, 0, st>>>(l.S, l.qkv, qsrc, rawlin, C, T, att); k_scan_norm<<<T * kHeads, 64, 0, st>>>(att, l.onorm); }
@@ -717,9 +718,13 @@ struct Engine {
                     }
                 }
                 P(7);
-                static const int asub = env_int("NC_ATT_SUB", 4);   // chunks of 32 keys per block (1: version 2)
+                static const int asub_def = env_int("NC_ATT_SUB", 4);   // chunks of 32 keys per block (1: version 2)
+                static const int asub_dec = env_int("NC_ATT_SUB_DEC", 0);   // optional override for n <= 2 (1 or 2 to fill all 28 SMs)
+                const int asub = (asub_dec > 0 && n <= 2) ? asub_dec : asub_def;
                 static const bool attq = env_int("NC_ATTQ", 1) != 0;
                 if (asub == 4 && attq && kv8) k_att1q<4><<<n * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                else if (asub == 2 && attq && kv8) k_att1q<2><<<n * (kTopAtt / (kAttChunk * 2)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
+                else if (asub == 1 && attq && kv8) k_att1q<1><<<n * kAttBlocks, 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 else if (asub == 4) k_att1s<4><<<n * (kTopAtt / (kAttChunk * 4)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 else if (asub == 2) k_att1s<2><<<n * (kTopAtt / (kAttChunk * 2)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
                 else if (asub == 8) k_att1s<8><<<n * (kTopAtt / (kAttChunk * 8)), 256, 0, st>>>(mq + (size_t) t0 * kMqaRows, kMqaRows, l.K, l.V, sel, C, part, t0);
@@ -883,11 +888,11 @@ struct Engine {
         k_wrT<768><<<T, 768, 0, st>>>(R, sh, up2, kDim, m_ffn, hid, xs);
         if (!nh_now) enqueue_head(hid, T, true);
     }
+    static constexpr int kKeyMtp = 1 << 12, kKeyLng = 1 << 13, kKeyNoHead = 1 << 14;
     std::map<int, cudaGraphExec_t> seg_graphs;
     static bool graph_cache_ok(int T) { return T <= 8 || ((T & (T - 1)) == 0 && T >= 16); }
     void enq_seg(int key, int s, int T) {
-        const int k = key % 10000;
-        nh_now = key >= 10000; lng = k >= 1000;
+        nh_now = (key & kKeyNoHead) != 0; lng = (key & kKeyLng) != 0;
         enqueue_seg(s, T);
         lng = false; nh_now = false;
     }
@@ -911,11 +916,10 @@ struct Engine {
     }
     void launch(int key, int T) {
         static const bool use = env_int("NC_GRAPH", 1) != 0;
-        // key: T, + 100 for the MTP block, + 1000 when a row sees more than kTopAtt keys (the indexer runs), + 10000 without heads
+        // key: T (bits 0..11) | kKeyMtp | kKeyLng (indexer runs past kTopAtt) | kKeyNoHead
         auto enq = [&] {
-            const int k = key % 10000;
-            nh_now = key >= 10000; lng = k >= 1000;
-            if (k % 1000 >= 100) enqueue_mtp(T); else enqueue_trunk(T);
+            nh_now = (key & kKeyNoHead) != 0; lng = (key & kKeyLng) != 0;
+            if (key & kKeyMtp) enqueue_mtp(T); else enqueue_trunk(T);
             lng = false; nh_now = false;
         };
         if (!use || !graph_cache_ok(T)) { enq(); cudaStreamQuery(st); return; }
@@ -1173,7 +1177,7 @@ struct Engine {
             }
             for (float& v : score) v *= dyn_decay;
         }
-        const int key = T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0);
+        const int key = T | (pos + T > kTopAtt ? kKeyLng : 0) | (nohead ? kKeyNoHead : 0);
         if (T > kHeadRows) {
             // a long window, segment by segment: never launch past the current MoE block before serving it, so a WDDM
             // cudaGraphLaunch flush can never block behind an unserved k_moe_fin (AB-BA deadlock); every segment's graph
@@ -1358,7 +1362,7 @@ struct Engine {
         hC->pos = pos; hC->spos = spos; hC->seq = ++seq; hC->commit = 0;
         head_off = T > kHeadRows ? T - 1 : 0;
         put_emb(tok_next, T, 1);
-        launch(100 + T + (pos + T > kTopAtt ? 1000 : 0) + (nohead ? 10000 : 0), T);
+        launch(T | kKeyMtp | (pos + T > kTopAtt ? kKeyLng : 0) | (nohead ? kKeyNoHead : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
         if (!vocab_perm.empty() && !nohead) {
