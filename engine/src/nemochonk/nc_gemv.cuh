@@ -259,7 +259,7 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv2q(const uint32_t* __restric
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const float inv = m > 1e-30f ? 127.f / m : 0.f;
             const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), d = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
             xq[w] = (a & 0xff) | ((b & 0xff) << 8) | ((d & 0xff) << 16) | ((e & 0xff) << 24);
             if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
@@ -335,7 +335,7 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv3q(const uint32_t* __restric
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const float inv = m > 1e-30f ? 127.f / m : 0.f;
             const int qa = __float2int_rn(v.x * inv), qb = __float2int_rn(v.y * inv), qd = __float2int_rn(v.z * inv), qe = __float2int_rn(v.w * inv);
             xq[w] = (qa & 0xff) | ((qb & 0xff) << 8) | ((qd & 0xff) << 16) | ((qe & 0xff) << 24);
             if ((w & 7) == 0) xd[w >> 3] = m * (1.f / 127.f);
@@ -391,6 +391,7 @@ __global__ void __launch_bounds__(kGvThreads) k_gemv3(const uint32_t* __restrict
     extern __shared__ float4 sx[];
     x += (size_t) blockIdx.y * T * ldx; y += (size_t) blockIdx.y * T * ldy;
     constexpr int CW = 6144 / T / 64;   // superblocks per 24 KB chunk (48 at T=2, 24 at T=4, 12 at T=8, 6 at T=16)
+    static_assert(CW > 0, "k_gemv3 T too large for 24 KB chunk");
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
     const int g = blockIdx.x * (8 / KS) + wp / KS, k = wp % KS;
     const bool ok = g * 32 < rows;

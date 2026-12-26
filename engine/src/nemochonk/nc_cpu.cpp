@@ -53,7 +53,7 @@ struct Act2U8 {
 
 inline void quant_block_u8(__m512 h0, __m512 h1, Act2U8& a, int b) {
     const float mx = _mm512_reduce_max_ps(_mm512_max_ps(h0, h1));
-    if (mx <= 0.f) {
+    if (mx <= 1e-30f) {
         _mm256_store_si256((__m256i*) (a.q + 32 * b), _mm256_setzero_si256());
         a.s[b] = 0.f;
         a.m[b] = 0u;
@@ -157,6 +157,62 @@ void down_slice_1_u8(const uint8_t* __restrict base, const Act2U8& act, float wt
         for (int i = 0; i < 8; ++i) {
             const __m512 sc = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) (sb + i * 16))), 23));
             y[i] = _mm512_fmadd_ps(a[i], _mm512_mul_ps(sc, as), y[i]);
+        }
+    }
+    const __m512 vw = _mm512_set1_ps(wt);
+    for (int i = 0; i < 8; ++i)
+        _mm512_store_ps(dst + i * 16, _mm512_fmadd_ps(y[i], vw, _mm512_load_ps(dst + i * 16)));
+}
+
+/// Register-resident sparse VBMI+VNNI w2 for nt == 1: packs 4 active columns inline (no VnniPlan), holds y[8] in ZMMs.
+void down_slice_vnni_1(const uint8_t* __restrict base, const Act2U8& act, float wt, float* __restrict dst) {
+    const __m512i tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kTabS8));
+    const __m512i tr = _mm512_load_si512(kTrans4x16);
+    const __m512i lo4 = _mm512_set1_epi8(15);
+    constexpr int PF = 4;
+    for (int p = 0; p < PF; ++p) pf_block(base + (size_t) p * kW2ColBlk, act.m[p]);
+    __m512 y[8];
+    for (int i = 0; i < 8; ++i) y[i] = _mm512_setzero_ps();
+    for (int b = 0; b < 128; ++b) {
+        if (b + PF < 128) pf_block(base + (size_t) (b + PF) * kW2ColBlk, act.m[b + PF]);
+        uint32_t m = act.m[b];
+        if (!m) continue;
+        uint8_t lc[32];
+        int na = 0;
+        while (m) { lc[na++] = (uint8_t) _tzcnt_u32(m); m &= m - 1; }
+        const int ng = (na + 3) >> 2;
+        for (int i = na; i < ng * 4; ++i) lc[i] = lc[0];
+        uint32_t pa[8];
+        const uint8_t* qb = act.q + b * 32;
+        for (int k = 0; k < ng; ++k) {
+            const int i0 = k * 4;
+            uint32_t v = (uint32_t) qb[lc[i0]];
+            if (i0 + 1 < na) v |= (uint32_t) qb[lc[i0 + 1]] << 8;
+            if (i0 + 2 < na) v |= (uint32_t) qb[lc[i0 + 2]] << 16;
+            if (i0 + 3 < na) v |= (uint32_t) qb[lc[i0 + 3]] << 24;
+            pa[k] = v;
+        }
+        const uint8_t* sb = base + (size_t) b * kW2ColBlk;
+        const uint8_t* cols = sb + 128;
+        const __m512 as = _mm512_broadcastss_ps(_mm_load_ss(&act.s[b]));
+        for (int q = 0; q < 4; ++q) {
+            __m512i alo = _mm512_setzero_si512(), ahi = _mm512_setzero_si512();
+            for (int k = 0; k < ng; ++k) {
+                __m512i z = _mm512_castsi128_si512(_mm_load_si128((const __m128i*) (cols + (size_t) lc[k * 4 + 0] * 64 + q * 16)));
+                z = _mm512_inserti32x4(z, _mm_load_si128((const __m128i*) (cols + (size_t) lc[k * 4 + 1] * 64 + q * 16)), 1);
+                z = _mm512_inserti32x4(z, _mm_load_si128((const __m128i*) (cols + (size_t) lc[k * 4 + 2] * 64 + q * 16)), 2);
+                z = _mm512_inserti32x4(z, _mm_load_si128((const __m128i*) (cols + (size_t) lc[k * 4 + 3] * 64 + q * 16)), 3);
+                const __m512i zt = _mm512_permutexvar_epi8(tr, z);
+                const __m512i wl = _mm512_shuffle_epi8(tab, _mm512_and_si512(zt, lo4));
+                const __m512i wh = _mm512_shuffle_epi8(tab, _mm512_and_si512(_mm512_srli_epi16(zt, 4), lo4));
+                const __m512i pv = _mm512_set1_epi32((int) pa[k]);
+                alo = _mm512_dpbusd_epi32(alo, pv, wl);
+                ahi = _mm512_dpbusd_epi32(ahi, pv, wh);
+            }
+            const __m512 scl = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) (sb + q * 32))), 23));
+            const __m512 sch = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) (sb + q * 32 + 16))), 23));
+            y[2 * q]     = _mm512_fmadd_ps(_mm512_cvtepi32_ps(alo), _mm512_mul_ps(scl, as), y[2 * q]);
+            y[2 * q + 1] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ahi), _mm512_mul_ps(sch, as), y[2 * q + 1]);
         }
     }
     const __m512 vw = _mm512_set1_ps(wt);
@@ -419,6 +475,54 @@ inline void row_group(const uint8_t* __restrict codes, const uint8_t* __restrict
     for (int t = 0; t < NT; ++t) emit(t, y[t]);
 }
 
+/// Fused pair of consecutive row-groups (g, g + 1) for NT <= 2: broadcasts each Act1 activation word once for both groups.
+template <int NT, int CB, bool PREFETCH, class A, class Emit>
+inline void row_group_pair(const uint8_t* __restrict codes, const uint8_t* __restrict scales, const A* const* __restrict act, int g, Emit&& emit) {
+    const __m512i tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i*) kTab));
+    const __m512i lo4 = _mm512_set1_epi8(15);
+    const uint8_t* c0 = codes + (size_t) g * CB * 256;
+    const uint8_t* c1 = c0 + (size_t) CB * 256;
+    const uint8_t* sc0 = scales + (size_t) g * CB * 16;
+    const uint8_t* sc1 = sc0 + (size_t) CB * 16;
+    __m512 y0[NT], y1[NT];
+    for (int t = 0; t < NT; ++t) { y0[t] = _mm512_setzero_ps(); y1[t] = _mm512_setzero_ps(); }
+    for (int b = 0; b < CB; ++b, c0 += 256, c1 += 256, sc0 += 16, sc1 += 16) {
+        __m512i a0[NT], a1[NT];
+        for (int t = 0; t < NT; ++t) { a0[t] = a1[t] = _mm512_set1_epi32(-act[t]->c[b]); }
+        for (int k = 0; k < 4; ++k) {
+            if constexpr (PREFETCH) {
+                _mm_prefetch((const char*) c0 + NC_PF + 64 * k, _MM_HINT_T0);
+                _mm_prefetch((const char*) c1 + NC_PF + 64 * k, _MM_HINT_T0);
+            }
+            const __m512i z0 = _mm512_load_si512(c0 + 64 * k);
+            const __m512i l0 = _mm512_shuffle_epi8(tab, _mm512_and_si512(z0, lo4));
+            const __m512i h0 = _mm512_shuffle_epi8(tab, _mm512_and_si512(_mm512_srli_epi16(z0, 4), lo4));
+            const __m512i z1 = _mm512_load_si512(c1 + 64 * k);
+            const __m512i l1 = _mm512_shuffle_epi8(tab, _mm512_and_si512(z1, lo4));
+            const __m512i h1 = _mm512_shuffle_epi8(tab, _mm512_and_si512(_mm512_srli_epi16(z1, 4), lo4));
+            const int off = 32 * b + 8 * k;
+            for (int t = 0; t < NT; ++t) {
+                const __m512i ql = _mm512_broadcastd_epi32(_mm_loadu_si32(act[t]->q + off));
+                a0[t] = _mm512_dpbusd_epi32(a0[t], l0, ql);
+                a1[t] = _mm512_dpbusd_epi32(a1[t], l1, ql);
+            }
+            for (int t = 0; t < NT; ++t) {
+                const __m512i qh = _mm512_broadcastd_epi32(_mm_loadu_si32(act[t]->q + off + 4));
+                a0[t] = _mm512_dpbusd_epi32(a0[t], h0, qh);
+                a1[t] = _mm512_dpbusd_epi32(a1[t], h1, qh);
+            }
+        }
+        const __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) sc0)), 23));
+        const __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*) sc1)), 23));
+        for (int t = 0; t < NT; ++t) {
+            const __m512 as = _mm512_broadcastss_ps(_mm_load_ss(&act[t]->s[b]));
+            y0[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0[t]), _mm512_mul_ps(s0, as), y0[t]);
+            y1[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1[t]), _mm512_mul_ps(s1, as), y1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) emit(t, y0[t], y1[t]);
+}
+
 /// (16 tanh(max(x,0) / 16))^2; tanh(u) = 1 - 2 / (e^(2u) + 1)
 inline __m512 crelu2(__m512 x) {
     x = _mm512_max_ps(x, _mm512_setzero_ps());
@@ -502,7 +606,8 @@ struct CpuPool::Impl {
     int eh_rows = 0, eh_dim = 0, eh_kcand = 0, eh_tot = 0;
     const int *eh_cnt = nullptr, *eh_ids = nullptr;
     float* eh_lgs = nullptr;
-    int eh_row_of[4096], eh_idx_of[4096];
+    static constexpr int kEhCap = 16384;
+    int eh_row_of[kEhCap], eh_idx_of[kEhCap];
     const uint8_t* const* pf = nullptr;
     const volatile uint32_t* pf_stop = nullptr;
     uint32_t pf_val = 0;
@@ -549,10 +654,18 @@ struct CpuPool::Impl {
     template <int NT, bool PF, bool CONTIG> void up_pair_col(const CpuJob& J, Slot& S, const Act1* la, int t0, int g) {
         const Act1* a[NT];
         if constexpr (!CONTIG) for (int t = 0; t < NT; ++t) a[t] = &a1_ptr[J.tok[t0 + t]];
+        const int b = g >> 1;
+        if constexpr (!CONTIG && NT <= 2) {
+            static const bool rgp = !getenv("NC_CPU_RGP") || atoi(getenv("NC_CPU_RGP")) != 0;
+            if (rgp) {
+                row_group_pair<NT, kLat / 32, PF>(J.rec, J.rec + kW1Codes, a, g,
+                    [&](int t, __m512 y0, __m512 y1) { quant_block_u8(crelu2(y0), crelu2(y1), S.a2u[t0 + t], b); });
+                return;
+            }
+        }
         __m512 h0[NT];
         row_group<NT, kLat / 32, PF, false, CONTIG>(J.rec, J.rec + kW1Codes, la, a, g,
             [&](int t, __m512 y) { h0[t] = crelu2(y); });
-        const int b = g >> 1;
         row_group<NT, kLat / 32, PF, false, CONTIG>(J.rec, J.rec + kW1Codes, la, a, g + 1,
             [&](int t, __m512 y) { quant_block_u8(h0[t], crelu2(y), S.a2u[t0 + t], b); });
     }
@@ -623,8 +736,12 @@ struct CpuPool::Impl {
         if (W.zero_ep != moe_ep) { memset(W.out, 0, sizeof(float) * (size_t) T * kLat); W.zero_ep = moe_ep; }
         while (!S.ready.load(std::memory_order_acquire)) _mm_pause();
         const uint8_t* base = J.rec + kRec / 2 + (size_t) s * 128 * kW2ColBlk;
+        static const bool vnni1 = getenv("NC_CPU_VNNI1") && atoi(getenv("NC_CPU_VNNI1")) != 0;
         switch (J.nt) {
-            case 1: down_slice_1_u8(base, S.a2u[0], J.w[0], W.out[J.tok[0]] + s * 128); break;
+            case 1:
+                if (vnni1) down_slice_vnni_1(base, S.a2u[0], J.w[0], W.out[J.tok[0]] + s * 128);
+                else down_slice_1_u8(base, S.a2u[0], J.w[0], W.out[J.tok[0]] + s * 128);
+                break;
             case 2: down_slice_vnni_2(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
             case 3: down_slice_vnni_small<3>(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
             case 4: down_slice_vnni_small<4>(base, S.a2u, *S.plan, J.tok, J.w, W.out, s); break;
@@ -837,7 +954,7 @@ void CpuPool::exact_head(const float* hhid, const int8_t* hhead, const float* hh
     int tot = 0;
     for (int r = 0; r < rows; ++r) {
         const int n = std::min(cnt[r], kcand);
-        for (int i = 0; i < n && tot < 4096; ++i) { P.eh_row_of[tot] = r; P.eh_idx_of[tot] = i; ++tot; }
+        for (int i = 0; i < n && tot < Impl::kEhCap; ++i) { P.eh_row_of[tot] = r; P.eh_idx_of[tot] = i; ++tot; }
     }
     if (tot <= 0) { for (int r = 0; r < rows; ++r) best[r] = 0; return; }
     P.eh_hid = hhid; P.eh_h = hhead; P.eh_hs = hhead_s;
