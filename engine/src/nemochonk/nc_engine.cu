@@ -125,12 +125,13 @@ struct Engine {
     int n_moe = 0, n_att = 0, n_gdp = 0;
     Mat head, mtp_in, draft_head; int draft_v = 262144;
     std::vector<int> vocab_perm;   // optional NC_DRAFT_MAP permutation: compact head row -> real Tekken vocab ID (0 extra VRAM!)
+    bool draft_perm = false;       // true iff draft_head rows are permuted by vocab_perm
     float *mtp_ne = nullptr, *mtp_nh = nullptr;
     std::vector<uint16_t> emb;
     size_t dense_bytes = 0;
     float *R, *xa, *xs, *xf, *rt, *mix, *h1, *sh, *acc, *z, *up2, *eh, *hid, *logits, *mq, *part, *att, *att_exp, *ent_w, *rawlin, *qlin;
     uint8_t *scratch = nullptr, *hq = nullptr, *w2_tmp = nullptr; float *hd = nullptr, *rt_d = nullptr; int *rt_q = nullptr;
-    bool w2_col = false;
+    bool w2_col = false; int w2_mb = 1; bool tab_dirty = false;
     int *grp_n = nullptr, *grp_e = nullptr, *grp_slot = nullptr, *grp_cnt = nullptr;   // long windows: the card experts' token groups (k_groups)
     bool commit = false; int head_off = 0;   // commit: the window is a prompt (Ctl::commit); head_off: a window past kHeadRows has its head on the last row only
     int *ent_exp = nullptr, zc_n = 0;
@@ -338,8 +339,9 @@ struct Engine {
             if (mf) { fseek(mf, 0, SEEK_END); int mn = (int) (ftell(mf) / 4); fclose(mf); if (mn >= 8192 && (mn % 8192) == 0) draft_v = mn; }
         }
         // NC_DRAFT_SHARE (with NC_HEAD2): the draft head is the first draft_v rows of the card's approximate head
-        if (head2 && env_int("NC_DRAFT_SHARE", 1)) { draft_head = head; draft_head.r = std::min(draft_v, head.r); }
-        else draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); mtp_in = mat({"mtp_linear.weight"}, Ba);
+        if (head2 && env_int("NC_DRAFT_SHARE", 1)) { draft_head = head; draft_head.r = std::min(draft_v, head.r); draft_perm = !vocab_perm.empty(); }
+        else { draft_head = draft_v >= 262144 ? head : mat({"output.weight"}, env_int("NC_B_DRAFT", 6), draft_v); draft_perm = (draft_v >= 262144 && !vocab_perm.empty()); }
+        mtp_in = mat({"mtp_linear.weight"}, Ba);
         wr_init.r[0] = -1.f; next_reads(wr_init, 0);
         for (int b = 0; b < 40; ++b) {
             Layer& l = L[(size_t) b]; const std::string p = "b" + std::to_string(b) + ".";
@@ -352,8 +354,8 @@ struct Engine {
         m_init.r[0] = -1.f; m_init.n1 = norm("b40.attention_norm.weight"); m_init.n2 = norm("b40.shortcut_moe_pre_norm.weight");
         m_mix.n1 = norm("b40.ffn_norm.weight"); m_ffn.n1 = norm("mtp_norm.weight");
         mtp_ne = vec("mtp_norm_e.weight"); mtp_nh = vec("mtp_norm_h.weight");
-        // the card's window buffers for the largest window this run uses (NC_WIN, default 512; at most kMaxT)
-        maxT = std::max(16, std::min(kMaxT, env_int("NC_WIN", 512)));
+        // the card's window buffers for the largest window this run uses (--win / NC_WIN, default 512; at most kMaxT)
+        maxT = std::max(16, std::min(kMaxT, maxT > 0 ? maxT : env_int("NC_WIN", 512)));
         const size_t T = (size_t) maxT;
         gemm8_init(maxT, 12288);   // the int8 GEMM's quantized x: maxT rows of up to 12288 columns (single 2D-grid launch)
         R = dev<float>(T * 3 * kDim); xa = dev<float>(T * kDim); xs = dev<float>(T * kDim); xf = dev<float>(T * kDim); rt = dev<float>(T * 1280);
@@ -376,7 +378,10 @@ struct Engine {
         const size_t ph_mtp = sz_mix + sz_eh;
         const size_t arena = std::max({ph_gdp, ph_mqa_base, ph_moe, ph_mtp, sz_logits});
         scratch = dev<uint8_t>(arena);
-        if (w2_col) w2_tmp = dev<uint8_t>(kRec / 2, false);
+        if (w2_col) {
+            w2_mb = std::max(1, std::min(16, env_int("NC_W2_MB", 1)));
+            w2_tmp = dev<uint8_t>((size_t) w2_mb * (kRec / 2), false);
+        }
         // Phase A (GDP): mix | att (GDP) | rawlin | qlin
         mix = (float*) scratch;
         att = (float*) (scratch + sz_mix);
@@ -1035,6 +1040,7 @@ struct Engine {
     void set_tab(int i, int v) {
         int16_t* c = cells + (n_cell++ & 0xffff); *c = (int16_t) v;
         CK(cudaMemcpyAsync(slot_tab + i, c, 2, cudaMemcpyHostToDevice, cp));
+        tab_dirty = true;
     }
     /// After each layer: the scores move and the experts the host computed become candidates.  The copies wait for flush().
     std::vector<uint8_t> used_now; std::vector<std::pair<float, int>> pend;
@@ -1044,6 +1050,7 @@ struct Engine {
         uint8_t* u = used_now.data() + (size_t) mi * kExperts;
         for (int t = 0; t < T; ++t)
             for (int k = 0; k < kTopK; ++k) {
+                if (H.w[t][k] == 0.f) continue;
                 const int id = H.id[t][k], e = id < 0 ? -1 - id : id;
                 if (!u[e]) { u[e] = 1; sc[e] += 1.f; if (hslot[(size_t) mi * kExperts + e] < 0) pend.push_back({0.f, mi * kExperts + e}); }
             }
@@ -1079,6 +1086,12 @@ struct Engine {
         bool scanned = false;
         int n = 0;
         std::vector<int> untrans;
+        std::vector<std::pair<int, int>> untrans_mb;
+        auto drain_mb = [&] {
+            for (auto& pr : untrans_mb)
+                k_w2_col_to_row<<<6 * 128, 128, 0, cp>>>(w2_tmp + (size_t) pr.second * (kRec / 2), pool + (size_t) pr.first * kRec + kRec / 2);
+            untrans_mb.clear();
+        };
         std::vector<std::pair<float, int>> keep;
         for (auto& c : pend) {
             const int mi = c.second / kExperts, e = c.second % kExperts;
@@ -1125,14 +1138,24 @@ struct Engine {
             const uint8_t* src = rec(mi, e);
             if (paged) { uint8_t* sp = stage + (size_t) staged_step++ * kRec; memcpy(sp, src, kRec); src = sp; }
             if (!nocopy) {
-                // Queue pure H2D DMA transfers back-to-back first; untranspose w2 on GPU after all H2D complete.
-                CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec, cudaMemcpyHostToDevice, cp));
-                if (w2_col) untrans.push_back(sl);
+                if (w2_col && w2_mb > 1) {
+                    // Multi-buffer w2_tmp: H2D w1 to pool & w2 directly to w2_tmp[bidx] (ZERO D2D copy!), untranspose in batch.
+                    if ((int) untrans_mb.size() >= w2_mb) drain_mb();
+                    const int bidx = (int) untrans_mb.size();
+                    CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec / 2, cudaMemcpyHostToDevice, cp));
+                    CK(cudaMemcpyAsync(w2_tmp + (size_t) bidx * (kRec / 2), src + kRec / 2, kRec / 2, cudaMemcpyHostToDevice, cp));
+                    untrans_mb.push_back({sl, bidx});
+                } else {
+                    // Queue pure H2D DMA transfers back-to-back first; untranspose w2 on GPU after all H2D complete.
+                    CK(cudaMemcpyAsync(pool + (size_t) sl * kRec, src, kRec, cudaMemcpyHostToDevice, cp));
+                    if (w2_col) untrans.push_back(sl);
+                }
             }
             set_tab(mi * kExperts + e, sl);
             if (scanned) donor_scan(mi);
             ++n; ++n_up;
         }
+        if (!untrans_mb.empty()) drain_mb();
         for (int sl : untrans) {
             CK(cudaMemcpyAsync(w2_tmp, pool + (size_t) sl * kRec + kRec / 2, kRec / 2, cudaMemcpyDeviceToDevice, cp));
             k_w2_col_to_row<<<6 * 128, 128, 0, cp>>>(w2_tmp, pool + (size_t) sl * kRec + kRec / 2);
@@ -1164,7 +1187,7 @@ struct Engine {
         if (pos + T > ctx) die("the context is full (" + std::to_string(ctx) + " tokens)");
         ensure_isc(pos + T);
         const bool kv_grew = kv_fit(pos + T);     // before the wait below: the slot table's changes go with the copies
-        if (kv_grew && !(dyn_up && slots)) { CK(cudaEventRecord(ev_up, cp)); CK(cudaStreamWaitEvent(st, ev_up, 0)); }
+        if ((kv_grew || tab_dirty) && !(dyn_up && slots)) { CK(cudaEventRecord(ev_up, cp)); CK(cudaStreamWaitEvent(st, ev_up, 0)); tab_dirty = false; }
         if (dyn_up && slots) {
             // the last step's copies end before this step routes; the scores fade once per step
             static const bool nowait = env_int("NC_NOWAIT", 0) != 0;   // timing test only: unsafe
@@ -1174,6 +1197,7 @@ struct Engine {
                 if (env_int("NC_UPSYNC", 0)) CK(cudaEventSynchronize(ev_up));   // timing test: the host waits, to measure the stall
                 t_upwait += ms_since(a0);
                 CK(cudaStreamWaitEvent(st, ev_up, 0));
+                tab_dirty = false;
             }
             for (float& v : score) v *= dyn_decay;
         }
@@ -1307,7 +1331,12 @@ struct Engine {
         if (dyn_up && slots) {
             CK(cudaEventRecord(ev_up, cp));
             CK(cudaStreamWaitEvent(st, ev_up, 0));
+            tab_dirty = false;
             for (float& v : score) v *= dyn_decay;
+        } else if (tab_dirty) {
+            CK(cudaEventRecord(ev_up, cp));
+            CK(cudaStreamWaitEvent(st, ev_up, 0));
+            tab_dirty = false;
         }
         k_ctl<<<1, 32, 0, st>>>(hC, C);
         k_ctl_n<<<1, 32, 0, st>>>(hC_b, C_b, B);
@@ -1365,7 +1394,7 @@ struct Engine {
         launch(T | kKeyMtp | (pos + T > kTopAtt ? kKeyLng : 0) | (nohead ? kKeyNoHead : 0), T);
         serve_moe(n_moe - 1, T);
         finish();
-        if (!vocab_perm.empty() && !nohead) {
+        if (draft_perm && !nohead) {
             const int rows = T > kHeadRows ? 1 : T;
             for (int r = 0; r < rows; ++r) {
                 const int n = std::min(HCd->n[r], kCand);
@@ -1383,7 +1412,8 @@ struct Engine {
     int best_of(int t) const {
         if (head2 && !draft_last) return hbest2[t - head_off];
         const int idx = (int) (0xffffffffu - (uint32_t) hbest[t - head_off]);
-        return vocab_perm.empty() ? idx : vocab_perm[(size_t) idx];
+        const bool perm = draft_last ? draft_perm : !vocab_perm.empty();
+        return perm ? vocab_perm[(size_t) idx] : idx;
     }
     /// NC_HEAD2: the candidates' exact logits (int8 rows x the head's input), into HC; the exact best per row
     void exact_head(int rows) {
@@ -1431,7 +1461,8 @@ int main(int argc, char** argv) {
         else if (a == "--n") n = atoi(v().c_str()); else if (a == "--ctx") ctx = atoi(v().c_str()); else if (a == "--win") win = atoi(v().c_str());
         else die("unknown option " + a);
     }
-    static Engine E; E.ctx = ctx; E.load(dir);
+    win = std::max(16, std::min(kMaxT, win));
+    static Engine E; E.ctx = ctx; E.maxT = win; E.load(dir);
     if (srv) { const int rc = serve(E, win); fflush(stdout); fflush(stderr); _exit(rc); }
     if (!pgen.empty() || !pfol.empty()) {
         const int rc = pgen.empty() ? probe_follow(E, pfol, win) : probe_gen(E, pgen, n, win);

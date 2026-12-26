@@ -522,12 +522,16 @@ int serve(Engine& E, int win) {
                 }
                 E.pool_fit_bytes((size_t) (kv_pool_top - n_bot.back()), false);
                 CK(cudaStreamSynchronize(E.cp));
-                // Move slots: if moving downward, go high->low; if upward, go low->high.
-                // Determine direction per slot safely (bounce via host if any two moves could cross).
+                // Move slots: verify strict global non-overlap against every unmoved slot before in-place D2D;
+                // otherwise fall back to 100%-safe host staging.
                 bool simple_down = true, simple_up = true;
                 for (size_t i = 1; i < B; ++i) {
                     if (n_bot[i] > active[i].bottom) simple_down = false;
-                    if (n_bot[i] < active[i].bottom) simple_up = false;
+                    if (n_kv_top[i] < active[i].kv_top) simple_up = false;
+                    for (size_t j = 0; j < i; ++j)
+                        if (n_kv_top[i] > active[j].bottom) simple_down = false;
+                    for (size_t j = i + 1; j < B; ++j)
+                        if (n_bot[i] < active[j].kv_top) simple_up = false;
                 }
                 auto move_one = [&](size_t i) {
                     const size_t kb = (size_t) active[i].pos * (size_t) E.kv_tok;
@@ -609,7 +613,7 @@ int serve(Engine& E, int win) {
                         if (kb) safe_d2d(kv_pool_top - kb, prom.kv_top - kb, kb);
                         prom.gdp_base = nullptr;
                         prom.kv_top = kv_pool_top;
-                        prom.cap = r.cap;
+                        prom.cap = active.size() == 1 ? std::max(prom.cap, new_cap0) : r.cap;
                         prom.bottom = kv_pool_top - (size_t) prom.cap * (size_t) E.kv_tok;
                         active[0] = std::move(prom);
                     }

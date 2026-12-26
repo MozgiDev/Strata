@@ -389,17 +389,18 @@ class Service:
     def metrics(self, all_requests: bool) -> dict:
         """GET /metrics: what the Monitor tab shows, in the form Strata's own server gives it (terminal/serve/server.py)."""
         now = time.time()
-        live = dict(self.live)
+        with self.live_lock:
+            live = dict(self.live)
+            hist = list(self.history)
+            t = dict(self.totals)
         started, first = live.pop("started", None), live.pop("first_token", None)
         busy = live["state"] in ("reading", "generating")
         live.update(phase=live.get("phase") if busy else None, elapsed_s=round(now - started, 1) if busy and started else None,
                     reused=None, tok_s_window_s=3.0 if live["state"] == "generating" else None)
-        hist = list(self.history)
         e = self.engine
         engine = {"model": self.model, "max_context": e.ctx, "images": self.vision_ok, "gen": 1, "family": "nemochonk",
                   "expert_slots": e.slots, "expert_cache_mib": e.slot_mib, "experts": e.experts}
         tel = self.telemetry.snapshot() if self.telemetry else {"now": {}, "history": {}, "static": {}}
-        t = self.totals
         last = hist[-1] if hist else None
         cache = {"enabled": True, "requests": t["requests"], "prompt_tokens": t["prompt_tokens"], "reused_tokens": t["reused"],
                  "requests_reused": sum(1 for r in hist if r.get("reused")),
@@ -536,23 +537,24 @@ class Service:
             emit(kind, d)
         done["wall_s"] = time.time() - t0
         n, reused = done["produced"], done["reused"]
-        self.history.append({
-            "id": "nc-" + uuid.uuid4().hex[:12], "time": t0, "duration_s": round(done["wall_s"], 1), "finish": done["finish"],
-            "gen": 1, "prompt_tokens": done["prompt"], "reused": reused, "output_tokens": n,
-            "prompt_total": done["prompt"], "prompt_read": done["prompt"] - (reused or 0),
-            "prompt_ms": done["prompt_ms"], "decode_ms": done["gen_ms"],
-            "decode_tok_s": round(1000 * n / done["gen_ms"], 1) if n >= 2 and done["gen_ms"] > 0 else None,
-            "hit_rate": None, "pcie_share": None, "pictures": len(enc.images) or None,
-            "drafts_offered": done["drafts"], "drafts_accepted": done["accepted"]})
-        t = self.totals
-        t["requests"] += 1
-        t["prompt_tokens"] += done["prompt"]
-        t["reused"] += reused or 0
-        t["output_tokens"] += n
-        t["prompt_ms"] += done["prompt_ms"]
-        t["decode_ms"] += done["gen_ms"]
-        t["drafts_offered"] += done["drafts"] or 0
-        t["drafts_accepted"] += done["accepted"] or 0
+        with self.live_lock:
+            self.history.append({
+                "id": "nc-" + uuid.uuid4().hex[:12], "time": t0, "duration_s": round(done["wall_s"], 1), "finish": done["finish"],
+                "gen": 1, "prompt_tokens": done["prompt"], "reused": reused, "output_tokens": n,
+                "prompt_total": done["prompt"], "prompt_read": done["prompt"] - (reused or 0),
+                "prompt_ms": done["prompt_ms"], "decode_ms": done["gen_ms"],
+                "decode_tok_s": round(1000 * n / done["gen_ms"], 1) if n >= 2 and done["gen_ms"] > 0 else None,
+                "hit_rate": None, "pcie_share": None, "pictures": len(enc.images) or None,
+                "drafts_offered": done["drafts"], "drafts_accepted": done["accepted"]})
+            t = self.totals
+            t["requests"] += 1
+            t["prompt_tokens"] += done["prompt"]
+            t["reused"] += reused or 0
+            t["output_tokens"] += n
+            t["prompt_ms"] += done["prompt_ms"]
+            t["decode_ms"] += done["gen_ms"]
+            t["drafts_offered"] += done["drafts"] or 0
+            t["drafts_accepted"] += done["accepted"] or 0
         log(f"done: prompt {done['prompt']} tok in {done['prompt_ms']:.0f} ms, {done['produced']} generated in {done['gen_ms']:.0f} ms"
             f" ({1000 * done['produced'] / max(done['gen_ms'], 1e-3):.1f} tok/s), finish {done['finish']}")
         return rep, done

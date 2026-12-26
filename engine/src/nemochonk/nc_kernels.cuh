@@ -1791,7 +1791,7 @@ __global__ void k_route(const float* __restrict__ rt, const float* __restrict__ 
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-            const float inv = m > 0.f ? 127.f / m : 0.f;
+            const float inv = m > 1e-30f ? 127.f / m : 0.f;
             const int a = __float2int_rn(v.x * inv), b = __float2int_rn(v.y * inv), c = __float2int_rn(v.z * inv), e = __float2int_rn(v.w * inv);
             const int q4 = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((e & 0xff) << 24);
             hq4[i] = q4;
@@ -2173,7 +2173,7 @@ __device__ __forceinline__ void quant_x8(const float* __restrict__ x, int n, int
         const float4 v = *(const float4*) (x + 4 * w);
         float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1)); m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2)); m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-        const float dd = m / 127.f, id = m > 0.f ? 127.f / m : 0.f;
+        const float dd = m / 127.f, id = m > 1e-30f ? 127.f / m : 0.f;
         const int a = __float2int_rn(v.x * id), b = __float2int_rn(v.y * id), c = __float2int_rn(v.z * id), e = __float2int_rn(v.w * id);
         q[w] = (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((e & 0xff) << 24);
         if ((w & 7) == 0) d[w >> 3] = dd;

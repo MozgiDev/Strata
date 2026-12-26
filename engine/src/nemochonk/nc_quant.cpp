@@ -16,7 +16,7 @@ uint16_t fit(const float* x, int B, int8_t* q) {
     const int qm = (1 << (B - 1)) - 1;
     float m = 0;
     for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(x[i]));
-    if (m == 0) { memset(q, 0, 32); return 0; }
+    if (m <= 1e-30f) { memset(q, 0, 32); return 0; }
     const __m512 a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
     const __m512 lo = _mm512_set1_ps((float) (-qm - 1)), hi = _mm512_set1_ps((float) qm);
     uint16_t bs = 0; float be = INFINITY;
@@ -25,6 +25,7 @@ uint16_t fit(const float* x, int B, int8_t* q) {
         const float s0 = m / (float) qm * (1.f - 0.025f * (float) k * (B == 6 ? 0.6f : 1.f));
         const uint16_t h = to_half(s0 * kScaleMul);
         const float s = from_half(h) / kScaleMul;
+        if (s <= 1e-30f) continue;
         const __m512 is = _mm512_set1_ps(1.f / s), vs = _mm512_set1_ps(s);
         const auto err = [&](__m512 v) {
             const __m512 r = _mm512_max_ps(lo, _mm512_min_ps(hi, _mm512_roundscale_ps(_mm512_mul_ps(v, is), 0)));
@@ -35,6 +36,7 @@ uint16_t fit(const float* x, int B, int8_t* q) {
         if (e < be) { be = e; bs = h; }
     }
     const float s = from_half(bs) / kScaleMul;
+    if (s <= 1e-30f) { memset(q, 0, 32); return 0; }
     for (int i = 0; i < 32; ++i) q[i] = (int8_t) std::clamp((int) std::lrintf(x[i] / s), -qm - 1, qm);
     return bs;
 }

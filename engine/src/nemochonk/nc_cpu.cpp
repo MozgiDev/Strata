@@ -407,7 +407,7 @@ template <int N> void quant(const float* x, Act<N>& a) {
     for (int b = 0; b < N / 32; ++b) {
         const __m512 x0 = _mm512_loadu_ps(x + 32 * b), x1 = _mm512_loadu_ps(x + 32 * b + 16);
         const float m = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_andnot_ps(sgn, x0), _mm512_andnot_ps(sgn, x1)));
-        const float s = m / 127.f, inv = m > 0.f ? 127.f / m : 0.f;
+        const float s = m / 127.f, inv = m > 1e-30f ? 127.f / m : 0.f;
         const __m512i i0 = _mm512_cvtps_epi32(_mm512_mul_ps(x0, _mm512_set1_ps(inv)));
         const __m512i i1 = _mm512_cvtps_epi32(_mm512_mul_ps(x1, _mm512_set1_ps(inv)));
         _mm_store_si128((__m128i*) (a.q + 32 * b), _mm512_cvtsepi32_epi8(i0));
@@ -420,7 +420,7 @@ template <int N> void quant(const float* x, Act<N>& a) {
 /// Quantize one 32-value non-negative block (h0 = [0..15], h1 = [16..31]) directly from registers into Act<N>.
 template <int N> inline void quant_block_pos(__m512 h0, __m512 h1, Act<N>& a, int b) {
     const float m = _mm512_reduce_max_ps(_mm512_max_ps(h0, h1));
-    if (m <= 0.f) {
+    if (m <= 1e-30f) {
         _mm256_store_si256((__m256i*) (a.q + 32 * b), _mm256_setzero_si256());
         a.s[b] = 0.f;
         a.c[b] = 0;
@@ -606,7 +606,7 @@ struct CpuPool::Impl {
     int eh_rows = 0, eh_dim = 0, eh_kcand = 0, eh_tot = 0;
     const int *eh_cnt = nullptr, *eh_ids = nullptr;
     float* eh_lgs = nullptr;
-    static constexpr int kEhCap = 16384;
+    static constexpr int kEhCap = 131072;   // kHeadRows (16) * kCand (8192)
     int eh_row_of[kEhCap], eh_idx_of[kEhCap];
     const uint8_t* const* pf = nullptr;
     const volatile uint32_t* pf_stop = nullptr;
