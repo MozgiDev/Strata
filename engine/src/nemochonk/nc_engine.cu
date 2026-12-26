@@ -680,7 +680,7 @@ struct Engine {
             else k_scan<<<kHeads, 256, 0, st>>>(l.S, l.qkv, qsrc, rawlin, l.onorm, C, T, att);
             P(1);
             if (!ring_dir) {
-                const int r0 = std::max(0, T - 16);   // the rings keep the window's last 16 rows
+                const int r0 = std::max(0, T - kRing);   // the rings keep the window's last kRing rows
                 k_ring2<<<(T - r0) * 36, 256, 0, st>>>(rawlin, qlin, C, r0, l.raw, l.qkv);
             }
             P(4);

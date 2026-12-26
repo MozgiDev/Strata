@@ -7,7 +7,7 @@ namespace nemochonk {
 constexpr int kDim = 3072, kHeads = 24, kKd = 128, kVd = 64, kHh = 3;
 constexpr int kRaw = 18528, kRawGate = 16896, kRawA = 18432, kRawB = 18456;   // q | k | v | gate | alpha | beta
 constexpr int kQkv = 712;                       // per head: q 128 | k 3x128 | v 3x64 | decay | beta x3 | pad
-constexpr int kRing = 16;                       // positions kept for the conv's history and the commit
+constexpr int kRing = 32;                       // positions kept for the conv's history and the commit (safe for T=16 LOOK rejects)
 constexpr int kMqaRows = 4096 + 256 + 256 + 128 + 32;   // q | k | v | indexer k | indexer weights (4, padded)
 constexpr int kEnt = kTopK * kMaxT;
 constexpr float kEps = 1e-5f;
